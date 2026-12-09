@@ -61,6 +61,9 @@ struct SettingsView: View {
                 .onExitCommand { showAnalytics = false }
         }
         .sheet(isPresented:$showHelp) { HelpView(settings:settings) }
+        .sheet(isPresented:$settings.showConversionDiagnostics) {
+            ConversionDiagnosticsView(diagnostics: engine.conversionDiagnostics, makeReport: engine.conversionReport(example:))
+        }
         .sheet(isPresented:$newRule) { RuleEditor(rule:editing ?? UserRule(text:"")) { rule in
             if let i = settings.value.rules.firstIndex(where:{$0.id == rule.id}) { settings.value.rules[i] = rule }
             else { settings.value.rules.append(rule) }
@@ -325,6 +328,7 @@ struct SettingsView: View {
             }
             Section {
                 Button("Помощь") { showHelp = true }
+                Button("Диагностика…") { settings.showConversionDiagnostics = true }
                 Link("GitHub", destination: SupportPrompt.repository)
                 Button("Открыть папку настроек") { settings.flush(); NSWorkspace.shared.open(settings.folder) }
             }

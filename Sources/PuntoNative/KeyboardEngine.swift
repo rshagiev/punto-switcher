@@ -12,8 +12,9 @@ enum KeyboardStartBlocker: Equatable {
 final class KeyboardEngine {
     private let log = Logger(subsystem:"dev.rshagiev.PuntoNative",category:"Keyboard")
     let settings: Settings
-    let access = TextAccess()
+    let access: TextAccess
     let feedback = ConversionFeedback()
+    let conversionDiagnostics = ConversionDiagnostics()
     var pendingFeedback: (pid:pid_t,source:String)?
     let rules: AutoRules
     var tap: CFMachPort?
@@ -25,12 +26,41 @@ final class KeyboardEngine {
     var ownerSource = ""
     var undo: (before: String, after: String, suffix: String, focus: Focus, source: String, automatic: Bool)?
     var justConverted = false
-    var busy = false
-    var deferredEvents: [CGEvent] = []
-    var replayInFlight = false
+    private var operationCounter: UInt64 = 0
+    private var inputOperation: UInt64?
+    var busy: Bool { inputOperation != nil }
+    private(set) var deferredEvents: [(event: CGEvent, ignoreModifierGesture: Bool)] = []
+    private let captureReplayDestination: () -> (() -> Bool)
+    private var replayDestinationMatches: (() -> Bool)?
+    private(set) var pendingReplay: Int64?
+    private var replayCounter: UInt32 = 0
+    private var replayTimeout: DispatchWorkItem?
+    private let replayWait: DispatchTimeInterval
+    private var waitingForModifierRelease = false
+    private let currentModifierFlags: () -> CGEventFlags
     var fenceCounter: Int64 = 0
-    var pendingFence: Int64?
-    private var pendingCountedConversion: Bool?
+    private enum EditPurpose {
+        case automatic, manual(UserRule?), undo(learn: String?)
+
+        var isAutomatic: Bool {
+            if case .automatic = self { return true }
+            return false
+        }
+
+        var diagnosticReason: String {
+            switch self {
+            case .automatic: return "automaticReplacementScheduled"
+            case .manual: return "manualReplacementScheduled"
+            case .undo: return "undoScheduled"
+            }
+        }
+    }
+
+    private var pendingEdit: (tag: Int64, operation: UInt64, purpose: EditPurpose, focus: Focus, readback: TextEditReadback?)?
+    var pendingFence: Int64? { pendingEdit?.tag }
+    private var readbackEpoch: UInt64 = 0
+    private var manualRuleRevision: UInt64 = 0
+    private(set) var lastManualRule: UserRule?
     var pendingLearningPrompt: String?
     var generation: UInt64 = 0
     var shortcutRecorder = ShortcutRecorder()
@@ -53,8 +83,18 @@ final class KeyboardEngine {
     var onLearning: ((String) -> Void)?
     var suppressedKeys: Set<UInt16> = []
     var soundCache: [String: NSSound] = [:]
-    init(settings: Settings, resources: URL? = Bundle.main.resourceURL) {
+    init(settings: Settings, resources: URL? = Bundle.main.resourceURL,
+         currentModifierFlags: @escaping () -> CGEventFlags = { CGEventSource.flagsState(.combinedSessionState) },
+         access: TextAccess = TextAccess(), replayWait: DispatchTimeInterval = .milliseconds(250),
+         captureReplayDestination: @escaping () -> (() -> Bool) = {
+             let focus = Focus.current()
+             return { focus?.stillFocused() == true }
+         }) {
         self.settings = settings
+        self.currentModifierFlags = currentModifierFlags
+        self.access = access
+        self.replayWait = replayWait
+        self.captureReplayDestination = captureReplayDestination
         let root = resources ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("Resources")
         rules = AutoRules(dictionary: (try? String(contentsOf: root.appendingPathComponent("ps.dat.txt"), encoding: .utf8)) ?? "", triggers: (try? String(contentsOf: root.appendingPathComponent("triggers.dat.txt"), encoding: .utf8)) ?? "")
         lastApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
@@ -75,7 +115,7 @@ final class KeyboardEngine {
 
         let mask = [CGEventType.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown,
                     .leftMouseUp, .rightMouseUp, .otherMouseUp, .leftMouseDragged, .rightMouseDragged,
-                    .otherMouseDragged, .scrollWheel].reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+                    .otherMouseDragged, .scrollWheel, .null].reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
         guard let tap = createTap(mask: mask) else {
             settings.keyboardBlocker = .eventTapUnavailable
             return
@@ -96,19 +136,20 @@ final class KeyboardEngine {
 
         self.tap = tap
         tapSource = source
+        waitingForModifierRelease = currentModifierFlags().rawValue & Shortcut.mask != 0
         settings.keyboardBlocker = nil
         settings.running = true; settings.message = "Готов к работе"; onStatus?()
         if CommandLine.arguments.contains("--diagnostics") {
             diagnosticTimer = Timer.scheduledTimer(withTimeInterval:0.1,repeats:true) { [weak self] _ in
                 guard let self else { return }
-                let state: [String:Any] = ["feedback":self.feedback.diagnostics,"maxCallbackMilliseconds":self.maxCallbackSeconds * 1000,"tapDisableCount":self.tapDisableCount,"pid":ProcessInfo.processInfo.processIdentifier,"busy":self.busy,"queued":self.deferredEvents.count,"inFlight":self.replayInFlight,"pendingFence":String(self.pendingFence ?? 0,radix:16),"lastTag":String(self.lastTag,radix:16),"lastFence":String(self.lastFence,radix:16)]
+                let state: [String:Any] = ["feedback":self.feedback.diagnostics,"maxCallbackMilliseconds":self.maxCallbackSeconds * 1000,"tapDisableCount":self.tapDisableCount,"pid":ProcessInfo.processInfo.processIdentifier,"busy":self.busy,"queued":self.deferredEvents.count,"inFlight":self.pendingReplay != nil,"pendingFence":String(self.pendingFence ?? 0,radix:16),"lastTag":String(self.lastTag,radix:16),"lastFence":String(self.lastFence,radix:16)]
                 if let data = try? JSONSerialization.data(withJSONObject:state) { try? data.write(to:self.settings.folder.appendingPathComponent("diagnostics.json"),options:.atomic) }
             }
         }
         maintenance = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.settings.flush()
-            if let tap = self.tap, !CGEvent.tapIsEnabled(tap: tap) { self.reset(); CGEvent.tapEnable(tap: tap,enable:true) }
+            if let tap = self.tap, !CGEvent.tapIsEnabled(tap: tap) { self.recoverTap() }
         }
     }
     private func canTapKeys() -> Bool {
@@ -123,24 +164,54 @@ final class KeyboardEngine {
         CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                           eventsOfInterest: mask, callback: { _, type, event, context in
             guard let context else { return Unmanaged.passUnretained(event) }
-            return Unmanaged<KeyboardEngine>.fromOpaque(context).takeUnretainedValue().handle(type, event)
+            let engine = Unmanaged<KeyboardEngine>.fromOpaque(context).takeUnretainedValue()
+            guard let result = engine.handle(type, event) else { return nil }
+            return result === event ? Unmanaged.passUnretained(result) : Unmanaged.passRetained(result)
         }, userInfo: Unmanaged.passUnretained(self).toOpaque())
     }
 
     func stop() {
         feedback.hide(); pendingFeedback = nil
+        lastManualRule = nil
         diagnosticTimer?.invalidate(); diagnosticTimer = nil
         maintenance?.invalidate(); maintenance = nil
         if let tapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(),tapSource,.commonModes) }
         if let tap { CFMachPortInvalidate(tap) }
-        tap = nil; tapSource = nil; reset(); access.finish(); settings.running = false
-        pendingFence = nil; pendingCountedConversion = nil; busy = false; replayInFlight = false
-        let pending = deferredEvents; deferredEvents.removeAll()
-        for event in pending { access.forward(event,throughEngine:false) }
+        tap = nil; tapSource = nil; resetAfterTapGap(); settings.running = false
+        releaseDeferredInput()
     }
     func reset() { generation &+= 1; justConverted = false; buffer.reset(); undo = nil; owner = nil; ownerPID = 0; ownerSource = "" }
+    private func resetKeyboardState() {
+        reset()
+        chord.reset()
+        shortcutRecorder.reset()
+    }
+    private func resyncModifiers() {
+        resetKeyboardState()
+        waitingForModifierRelease = currentModifierFlags().rawValue & Shortcut.mask != 0
+        for index in deferredEvents.indices where deferredEvents[index].event.type == .flagsChanged {
+            deferredEvents[index].ignoreModifierGesture = true
+        }
+    }
+    private func resetAfterTapGap() {
+        resyncModifiers()
+        readbackEpoch &+= 1
+        pendingEdit = nil; pendingFeedback = nil
+        inputOperation = nil
+        clearPendingReplay()
+        access.finish()
+    }
+    private func recoverTap() {
+        resetAfterTapGap()
+        if let tap { CGEvent.tapEnable(tap:tap,enable:true) }
+        DispatchQueue.main.async { [weak self] in self?.drainInput() }
+    }
     func appChanged() {
         feedback.hide(); pendingFeedback = nil
+        if !deferredEvents.isEmpty, replayDestinationMatches?() == false {
+            clearPendingReplay()
+            discardDeferredInput()
+        }
         if NSWorkspace.shared.frontmostApplication?.bundleIdentifier != Bundle.main.bundleIdentifier { settings.recording = nil; shortcutRecorder.reset() }
         if settings.value.rememberLayout, !excluded(manual:true) {
             if let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier {
@@ -149,7 +220,7 @@ final class KeyboardEngine {
                 else { appLayouts[app] = Layouts.currentID }
             }
         }
-        reset(); chord.reset()
+        resyncModifiers()
     }
     func inputSourceChanged() {
         let id = Layouts.currentID
@@ -177,29 +248,159 @@ final class KeyboardEngine {
         if silent { silentSourceChange = target }
         if !Layouts.select(target) { silentSourceChange = nil; settings.message = "Выбранная раскладка недоступна" }
     }
+    func beginInputOperation() -> UInt64? {
+        guard !busy else { return nil }
+        operationCounter &+= 1
+        inputOperation = operationCounter
+        return operationCounter
+    }
+    @discardableResult
+    func endInputOperation(_ operation: UInt64) -> Bool {
+        guard inputOperation == operation else { return false }
+        inputOperation = nil
+        return true
+    }
     func drainInput() {
-        guard !busy, !replayInFlight else { return }
-        guard !deferredEvents.isEmpty else {
-            if let word = pendingLearningPrompt {
-                pendingLearningPrompt = nil
-                DispatchQueue.main.async { [weak self] in self?.onLearning?(word) }
-            }
+        guard !busy, pendingReplay == nil else { return }
+        // A protected destination must not receive synthetic input from the old queue.
+        if IsSecureEventInputEnabled() {
+            if !deferredEvents.isEmpty { discardDeferredInput() }
             return
         }
-        let next = deferredEvents.removeFirst()
-        replayInFlight = true
-        access.forward(next,throughEngine:true)
+        if let tag = prepareReplay() {
+            let timeout = DispatchWorkItem { [weak self] in self?.expireReplay(tag) }
+            replayTimeout = timeout
+            DispatchQueue.main.asyncAfter(deadline: .now() + replayWait, execute: timeout)
+            if !access.postControl(tag) { expireReplay(tag) }
+        } else if let word = pendingLearningPrompt {
+            pendingLearningPrompt = nil
+            DispatchQueue.main.async { [weak self] in self?.onLearning?(word) }
+        }
+    }
+    func prepareReplay() -> Int64? {
+        guard !busy, pendingReplay == nil, !deferredEvents.isEmpty else { return nil }
+        replayCounter &+= 1
+        let tag = TextAccess.replayBase + Int64(replayCounter)
+        pendingReplay = tag
+        return tag
+    }
+    private func clearPendingReplay() {
+        pendingReplay = nil
+        replayTimeout?.cancel()
+        replayTimeout = nil
+    }
+    private func discardDeferredInput() {
+        for entry in deferredEvents where entry.event.type == .keyUp {
+            _ = handleKeyUp(entry.event)
+        }
+        deferredEvents.removeAll(keepingCapacity: true)
+        replayDestinationMatches = nil
+        resyncModifiers()
+    }
+
+    private func releaseDeferredInput() {
+        guard !deferredEvents.isEmpty else { return }
+        guard !IsSecureEventInputEnabled(), replayDestinationMatches?() == true else {
+            discardDeferredInput()
+            return
+        }
+        let pending = deferredEvents
+        deferredEvents.removeAll()
+        replayDestinationMatches = nil
+        resyncModifiers()
+        for entry in pending {
+            switch entry.event.type {
+            case .keyUp:
+                guard handleKeyUp(entry.event) != nil else { continue }
+            case .keyDown:
+                if entry.event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                    suppressedKeys.remove(UInt16(entry.event.getIntegerValueField(.keyboardEventKeycode)))
+                }
+            default: break
+            }
+            access.forward(entry.event)
+        }
+    }
+
+    private func expireReplay(_ tag: Int64) {
+        guard pendingReplay == tag else { return }
+        log.error("Replay wake-up timed out; releasing input without conversion where the destination still matches")
+        conversionDiagnostics.record(.keyboard, "replayTimeout")
+        clearPendingReplay()
+        // A late wake-up contains no user input. The original head is still in the queue.
+        releaseDeferredInput()
+        drainInput()
     }
     func finishEdit(_ tag: Int64, completed: Bool) {
-        guard pendingFence == tag else { return }
-        pendingFence = nil; busy = false
-        if completed, let automatic = pendingCountedConversion,
-           let pendingFeedback, NSWorkspace.shared.frontmostApplication?.processIdentifier == pendingFeedback.pid {
-            recordConversion(automatic: automatic)
+        guard let edit = pendingEdit, edit.tag == tag, endInputOperation(edit.operation) else { return }
+        pendingEdit = nil
+        if completed, let pendingFeedback, NSWorkspace.shared.frontmostApplication?.processIdentifier == pendingFeedback.pid {
+            switch edit.purpose {
+            case .automatic: recordConversion(automatic: true)
+            case .manual(let rule):
+                completeManualConversion(rule, after: edit.readback, in: edit.focus)
+            case .undo(let word):
+                if let word {
+                    verifyEdit(edit.readback, in: edit.focus) { [weak self] in
+                        guard let self else { return }
+                        self.registerCancellation(word)
+                        self.drainInput()
+                    }
+                } else {
+                    clearManualRule()
+                }
+            }
         }
-        pendingCountedConversion = nil
+        conversionDiagnostics.record(.replacement, completed ? "fenceReceived" : "fenceTimeout")
         if let request = pendingFeedback { pendingFeedback = nil; showFeedback(pid:request.pid,source:request.source) }
         drainInput()
+    }
+
+    private func verifyEdit(_ readback: TextEditReadback?, in focus: Focus, confirmed: @escaping () -> Void) {
+        guard let readback else {
+            conversionDiagnostics.record(.replacement, "editorUnverifiable")
+            return
+        }
+        let epoch = readbackEpoch
+        // The fence runs in the tap. The application handles the posted keys on its own queue.
+        let started = DispatchTime.now()
+        let delays: [TimeInterval] = [0, 0.025, 0.075, 0.18]
+        func check(attempt: Int) {
+            DispatchQueue.main.asyncAfter(deadline: started + delays[attempt]) { [weak self] in
+                guard let self, self.readbackEpoch == epoch,
+                      !IsSecureEventInputEnabled(), focus.stillFocused() else { return }
+                if let value = focus.value, readback.confirms(value) {
+                    self.conversionDiagnostics.record(.replacement, "editorConfirmed")
+                    confirmed()
+                } else if delays.indices.contains(attempt + 1) {
+                    check(attempt: attempt + 1)
+                } else {
+                    self.conversionDiagnostics.record(.replacement, "editorUnconfirmed")
+                }
+            }
+        }
+        check(attempt: 0)
+    }
+
+    private func clearManualRule() {
+        manualRuleRevision &+= 1
+        lastManualRule = nil
+    }
+
+    private func completeManualConversion(_ rule: UserRule?, after readback: TextEditReadback?, in focus: Focus) {
+        guard let readback else {
+            // Some editors expose no readable buffer. Keep conversion available there,
+            // and require actual text evidence before offering to train a rule.
+            recordConversion(automatic: false)
+            if rule != nil { conversionDiagnostics.record(.replacement, "editorUnverifiable") }
+            return
+        }
+        let revision = manualRuleRevision
+        verifyEdit(readback, in: focus) { [weak self] in
+            guard let self else { return }
+            self.recordConversion(automatic: false)
+            if self.manualRuleRevision == revision { self.lastManualRule = rule }
+        }
     }
 
     private func recordConversion(automatic: Bool) {
@@ -214,7 +415,12 @@ final class KeyboardEngine {
             self.feedback.show(text,pid:pid)
         }
     }
-    func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
+    private func handleKeyUp(_ event: CGEvent) -> CGEvent? {
+        let key = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+        if suppressedKeys.remove(key) != nil { return nil }
+        return event
+    }
+    func handle(_ type: CGEventType, _ event: CGEvent) -> CGEvent? {
         let started = CFAbsoluteTimeGetCurrent()
         defer {
             let elapsed = CFAbsoluteTimeGetCurrent() - started
@@ -223,94 +429,140 @@ final class KeyboardEngine {
         }
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             tapDisableCount += 1
-            log.error("Event tap was disabled by the system"); reset()
-            pendingFence = nil; pendingCountedConversion = nil; busy = false; replayInFlight = false
-            if let tap { CGEvent.tapEnable(tap:tap,enable:true) }
-            DispatchQueue.main.async { [weak self] in self?.drainInput() }
-            return Unmanaged.passUnretained(event)
+            conversionDiagnostics.record(.keyboard, type == .tapDisabledByTimeout ? "tapTimeout" : "tapDisabled")
+            log.error("Event tap was disabled by the system")
+            recoverTap()
+            return event
         }
         let tag = event.getIntegerValueField(.eventSourceUserData)
         lastTag = tag
-        if tag >= TextAccess.fenceBase && tag < TextAccess.fenceBase + 0x100000000 {
+        if type == .null, tag >= TextAccess.fenceBase && tag < TextAccess.fenceBase + 0x100000000 {
             lastFence = tag
             finishEdit(tag, completed: true)
             return nil
         }
-        if tag == TextAccess.marker { return Unmanaged.passUnretained(event) }
+        if type == .null, TextAccess.replayRange.contains(tag) {
+            guard tag == pendingReplay else { return nil }
+            clearPendingReplay()
+            guard !busy else { return nil }
+            guard !IsSecureEventInputEnabled() else {
+                discardDeferredInput()
+                return nil
+            }
+            let next = deferredEvents.removeFirst()
+            if deferredEvents.isEmpty { replayDestinationMatches = nil }
+            defer { DispatchQueue.main.async { [weak self] in self?.drainInput() } }
+            guard let restored = access.forwardedEvent(next.event) else {
+                return next.event
+            }
+            return handleInput(restored.type, restored, replayed: true, ignoreModifierGesture: next.ignoreModifierGesture)
+        }
+        if tag == TextAccess.marker || type == .null { return event }
+        return handleInput(type, event, replayed: false, ignoreModifierGesture: false)
+    }
+
+    private func handleInput(_ type: CGEventType, _ event: CGEvent, replayed: Bool, ignoreModifierGesture: Bool) -> CGEvent? {
         if [.keyDown,.leftMouseDown,.rightMouseDown,.otherMouseDown,.scrollWheel].contains(type) { onUserInteraction?() }
-        let replayed = tag == TextAccess.replayMarker
-        if replayed { replayInFlight = false }
-        if busy || (!replayed && (replayInFlight || !deferredEvents.isEmpty)) {
-            if let copy = event.copy() { deferredEvents.append(copy); return nil }
+        var ignoreModifierGesture = ignoreModifierGesture
+        if !replayed, type == .flagsChanged, waitingForModifierRelease || IsSecureEventInputEnabled() {
+            ignoreModifierGesture = true
+            waitingForModifierRelease = event.flags.rawValue & Shortcut.mask != 0
         }
-        defer {
-            if replayed { DispatchQueue.main.async { [weak self] in self?.drainInput() } }
+        if busy || (!replayed && (pendingReplay != nil || !deferredEvents.isEmpty)) {
+            if let copy = event.copy() {
+                let entry = (copy, ignoreModifierGesture)
+                if deferredEvents.isEmpty { replayDestinationMatches = captureReplayDestination() }
+                deferredEvents.append(entry)
+                return nil
+            }
         }
-        if [.leftMouseDown,.rightMouseDown,.otherMouseDown,.scrollWheel].contains(type) { reset(); chord.reset(); return Unmanaged.passUnretained(event) }
+        if [.leftMouseDown,.rightMouseDown,.otherMouseDown,.scrollWheel].contains(type) {
+            if !buffer.text.isEmpty { diagnose(.buffer, "pointerReset", word: buffer.text) }
+            reset(); chord.reset(); return event
+        }
+        if type == .keyUp { return handleKeyUp(event) }
+        let secure = IsSecureEventInputEnabled()
+        if ignoreModifierGesture || secure {
+            if secure { conversionDiagnostics.record(.keyboard, "secureInput") }
+            resetKeyboardState(); return event
+        }
         let key = UInt16(event.getIntegerValueField(.keyboardEventKeycode)), flags = event.flags.rawValue & Shortcut.mask
-        if type == .keyUp { if suppressedKeys.remove(key) != nil { return nil }; return Unmanaged.passUnretained(event) }
+        if type == .keyDown, event.getIntegerValueField(.keyboardEventAutorepeat) == 0 { suppressedKeys.remove(key) }
         if settings.recording != nil {
             if type == .flagsChanged {
                 if let shortcut = shortcutRecorder.changed(flags) { saveShortcut(shortcut) }
                 // Keep the session's modifier state in sync while recording.
-                return Unmanaged.passUnretained(event)
+                return event
             } else if type == .keyDown {
                 if key == 53 { settings.recording = nil; shortcutRecorder.reset() }
                 else { saveShortcut(shortcutRecorder.keyPressed(key,flags:flags)); suppressedKeys.insert(key) }
             }
             return nil
         }
-        if IsSecureEventInputEnabled() { reset(); chord.reset(); return Unmanaged.passUnretained(event) }
-        if excluded(manual:true) { reset(); chord.reset(); return Unmanaged.passUnretained(event) }
+        let boundary = WordBoundary(key: key)
+        if excluded(manual:true) {
+            if type == .keyDown, let boundary { diagnose(.boundary, "appPaused", boundary: boundary.rawValue) }
+            reset(); chord.reset(); return event
+        }
         if type == .flagsChanged {
             if let combo = chord.changed(flags), let index = settings.value.shortcuts.firstIndex(where: { $0.key == nil && $0.modifiers == combo && $0.enabled }) { command(index) }
-            return Unmanaged.passUnretained(event)
+            return event
         }
-        guard type == .keyDown else { return Unmanaged.passUnretained(event) }
+        guard type == .keyDown else { return event }
         chord.keyPressed()
         if let index = settings.value.shortcuts.firstIndex(where: { $0.key == key && $0.modifiers == flags && $0.enabled }) {
             suppressedKeys.insert(key)
             if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 { command(index) }
             return nil
         }
-        guard flags & (Shortcut.command | Shortcut.control) == 0 else { reset(); return Unmanaged.passUnretained(event) }
+        guard flags & (Shortcut.command | Shortcut.control) == 0 else {
+            if !buffer.text.isEmpty { diagnose(.buffer, "modifiedKeyReset", word: buffer.text) }
+            reset(); return event
+        }
         let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         let source = Layouts.currentID
-        if ownerPID != pid || (!ownerSource.isEmpty && ownerSource != source) { reset() }
-        if key == 51 { justConverted = false; buffer.backspace(cancelAuto: settings.value.cancelKeys.contains(key)); undo = nil; return Unmanaged.passUnretained(event) }
+        if ownerPID != pid || (!ownerSource.isEmpty && ownerSource != source) {
+            if !buffer.text.isEmpty { diagnose(.buffer, "inputContextChanged", word: buffer.text, source: source) }
+            reset()
+        }
+        if key == 51 { justConverted = false; buffer.backspace(cancelAuto: settings.value.cancelKeys.contains(key)); undo = nil; return event }
         if [117,123,124,125,126,53,115,119,116,121].contains(key) {
+            if !buffer.text.isEmpty { diagnose(.buffer, "navigationReset", word: buffer.text, source: source) }
             reset()
             if settings.value.cancelKeys.contains(key) { buffer.cancelAuto(); ownerPID = pid; ownerSource = source }
-            return Unmanaged.passUnretained(event)
+            return event
         }
         if buffer.text.isEmpty {
             owner = Focus.current(); ownerPID = pid; ownerSource = source
-            if owner?.secure == true { reset(); return Unmanaged.passUnretained(event) }
-        }
-        guard source == settings.value.english || source == settings.value.russian else { reset(); return Unmanaged.passUnretained(event) }
-        let boundaries: [UInt16:String] = [49:" ",36:"\n",76:"\n",48:"\t"]
-        if let separator = boundaries[key] {
-            if key == 49 { settings.activity.typed(1) }
-            let word = buffer.text
-            let canAuto = automaticEnabled && !justConverted && !buffer.cancelled && !(settings.value.noTabEnter && key != 49) && !excluded(manual:false)
-            if canAuto && shouldAutomaticallyConvert(word,completed:true), let owner, owner.stillFocused(), !word.isEmpty {
-                let converted = convert(word)
-                if converted != word {
-                    if performTyped(before:word,after:converted,suffix:"",appendKey:key,focus:owner,automatic:true) {
-                        suppressedKeys.insert(key)
-                        return nil
-                    }
-                }
+            if owner?.secure == true {
+                conversionDiagnostics.record(.keyboard, "secureInput")
+                reset(); return event
             }
-            buffer.boundary(separator)
-            if var previous = undo, previous.suffix.isEmpty { previous.suffix = separator; undo = previous } else { undo = nil }
-            if key != 49 { reset() }
-            return Unmanaged.passUnretained(event)
+        }
+        guard source == settings.value.english || source == settings.value.russian else {
+            if let boundary { diagnose(.boundary, "unsupportedInputSource", boundary: boundary.rawValue, source: source) }
+            reset(); return event
+        }
+        if let boundary {
+            if boundary == .space { settings.activity.typed(1) }
+            let word = buffer.text
+            if convertAtBoundary(word, key: key, flags: event.flags, boundary: boundary, source: source) {
+                suppressedKeys.insert(key)
+                return nil
+            }
+            buffer.boundary(boundary.separator)
+            if var previous = undo, previous.suffix.isEmpty { previous.suffix = boundary.separator; undo = previous } else { undo = nil }
+            if boundary != .space {
+                let lastEdit = undo
+                reset()
+                undo = lastEdit
+            }
+            return event
         }
         // CGEvent's Unicode payload can be empty or left in the previous layout.
         // The original obtains text from keycode + modifiers + the active TIS layout.
         let text = Layouts.text(key, flags: event.flags)
-        guard !text.isEmpty, !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { reset(); return Unmanaged.passUnretained(event) }
+        guard !text.isEmpty, !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { reset(); return event }
         if var previous = undo, previous.suffix.isEmpty {
             previous.before += LayoutConversion.convert(text,toRussian:previous.source == settings.value.russian,pc:settings.value.russian.contains("Win"))
             previous.after += text; undo = previous
@@ -321,29 +573,114 @@ final class KeyboardEngine {
         // the complete converted word, deleting only the already-delivered prefix.
         // Scheduling this after the callback raced the editor's input queue and could
         // discard the buffer or duplicate the triggering character.
-        if automaticEnabled, !buffer.cancelled, !excluded(manual:false), shouldAutomaticallyConvert(buffer.text,completed:false), let owner {
+        if automaticEnabled, !buffer.cancelled,
+           shouldAutomaticallyConvert(buffer.text,completed:false,source:source), let owner {
             let word = buffer.text, after = convert(word)
             let delivered = String(word.dropLast(text.count))
-            if word != after, performTyped(before:delivered,after:after,suffix:"",appendKey:nil,focus:owner,automatic:true,undoBefore:word) {
+            if word != after, performTyped(before:delivered,after:after,suffix:"",appendKey:nil,focus:owner,purpose:.automatic,undoBefore:word) {
                 suppressedKeys.insert(key)
                 return nil
             }
         }
-        return Unmanaged.passUnretained(event)
+        return event
     }
-    func shouldAutomaticallyConvert(_ word: String, completed: Bool) -> Bool {
-        guard word.count < 32 else { return false }
+    private enum WordBoundary: String {
+        case space, enter, tab
+
+        init?(key: UInt16) {
+            switch key {
+            case 49: self = .space
+            case 36,76: self = .enter
+            case 48: self = .tab
+            default: return nil
+            }
+        }
+
+        var separator: String {
+            switch self {
+            case .space: return " "
+            case .enter: return "\n"
+            case .tab: return "\t"
+            }
+        }
+    }
+
+    private func convertAtBoundary(_ word: String, key: UInt16, flags: CGEventFlags, boundary: WordBoundary, source: String) -> Bool {
+        guard !word.isEmpty else { return false }
+        let reason: String?
+        if justConverted { reason = "justConverted" }
+        else if buffer.cancelled { reason = "cancelled" }
+        else if settings.value.noTabEnter && boundary != .space { reason = "disabledBoundary" }
+        else if !automaticEnabled { reason = "automaticDisabled" }
+        else { reason = nil }
+        if let reason {
+            diagnose(.boundary, reason, word: word, boundary: boundary.rawValue, source: source)
+            return false
+        }
+        guard shouldAutomaticallyConvert(word,completed:true,boundary:boundary.rawValue,source:source) else { return false }
+        guard let owner, owner.stillFocused() else {
+            diagnose(.boundary, "focusChanged", word: word, boundary: boundary.rawValue, source: source)
+            return false
+        }
+        let converted = convert(word)
+        guard converted != word else {
+            diagnose(.boundary, "unchangedAfterMapping", word: word, boundary: boundary.rawValue, source: source)
+            return false
+        }
+        return performTyped(before:word,after:converted,suffix:"",appendKey:key,appendFlags:flags,focus:owner,purpose:.automatic)
+    }
+
+    func shouldAutomaticallyConvert(_ word: String, completed: Bool, boundary: String? = nil, source: String? = nil) -> Bool {
+        guard !word.isEmpty else { return false }
+        guard word.count < 32 else {
+            if completed { diagnose(.boundary, "wordTooLong", word: word, boundary: boundary, source: source) }
+            return false
+        }
         let normalized = normalize(word)
-        guard rules.shouldConvert(normalized,completed:completed,userRules:settings.value.rules) else { return false }
-        if completed, !settings.value.rules.contains(where: { $0.matches(normalized) }) {
+        let decision = rules.decision(for:normalized,completed:completed,userRules:settings.value.rules,typedWord:word)
+        if completed || decision != .triggerMissing {
+            diagnose(completed ? .boundary : .whileTyping, decision.rawValue, word: word, boundary: boundary, source: source)
+        }
+        guard decision.converts else { return false }
+        if completed, decision == .dictionaryAllows {
             let target = ownerSource == settings.value.english ? settings.value.russian : settings.value.english
             // Original autocorrectWordLayout rejects a word that is also incorrect
             // in the destination layout, and plays the misprint sound (0x10003eec3).
             if rules.shouldConvert(normalize(convert(word),source:target),completed:true,userRules:[]) {
+                diagnose(.boundary, "destinationRuleAlsoConverts", word: word, boundary: boundary, source: source)
                 sound("misprint"); return false
             }
         }
         return true
+    }
+
+    private func diagnose(_ stage: ConversionDiagnostics.Stage, _ reason: String, word: String? = nil,
+                          boundary: String? = nil, source: String? = nil) {
+        guard conversionDiagnostics.isRecording else { return }
+        guard !IsSecureEventInputEnabled() else {
+            conversionDiagnostics.record(.keyboard, "secureInput")
+            return
+        }
+        let application = NSWorkspace.shared.frontmostApplication
+        guard application?.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+        let mode = application?.bundleIdentifier.map(settings.appMode(for:)) ?? .global
+        let context = ConversionDiagnostics.Context(
+            application: application?.bundleIdentifier, inputSource: source ?? Layouts.currentID,
+            appMode: mode.rawValue,
+            automaticEnabled: settings.value.canConvertLayout && mode.automaticEnabled(global: settings.value.automatic),
+            focusedElementExposed: owner.map { $0.element != nil })
+        conversionDiagnostics.record(stage, reason, context: context, boundary: boundary, wordLength: word?.count,
+                                     endsInPunctuation: word?.last.map(\.isPunctuation))
+    }
+
+    func conversionReport(example: String) throws -> Data {
+        try conversionDiagnostics.report(configuration: .init(
+            englishInputSource: settings.value.english, russianInputSource: settings.value.russian,
+            automaticByDefault: settings.value.automatic, noTabEnter: settings.value.noTabEnter,
+            noRepeatCorrection: settings.value.noRepeatCorrection, cancellationKeys: settings.value.cancelKeys.sorted(),
+            bundledRuleCount: rules.count, enabledUserRuleCount: settings.value.rules.filter(\.enabled).count,
+            keyboardRunning: settings.running, keyboardBlocker: settings.keyboardBlocker.map { String(describing: $0) },
+            tapDisableCount: tapDisableCount, maxKeyboardCallbackMilliseconds: maxCallbackSeconds * 1000), example: example)
     }
     func normalize(_ word: String, source: String? = nil) -> String {
         guard (source ?? ownerSource) == settings.value.russian, settings.value.russian == "com.apple.keylayout.Russian" else { return word }
@@ -373,15 +710,20 @@ final class KeyboardEngine {
         case 3: switchLayout(); reset()
         case 4,5:
             guard settings.value.lunaEnabled else { return }
-            DispatchQueue.main.async { [weak self] in self?.onProofread?(index == 4) }
+            let generation = self.generation
+            let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == generation, !IsSecureEventInputEnabled(),
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                self.onProofread?(index == 4)
+            }
         default:
             // A focus change or a new keystroke must invalidate a delayed command.
-            busy = true
+            guard let operation = beginInputOperation() else { return }
             let generation = self.generation
             let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
             DispatchQueue.main.asyncAfter(deadline:.now()+0.025) { [weak self] in
-                guard let self else { return }
-                self.busy = false
+                guard let self, self.endInputOperation(operation) else { return }
                 if self.generation == generation, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
                     self.manualConversion(changeCase:index == 2)
                 }
@@ -394,7 +736,7 @@ final class KeyboardEngine {
             settings.message = Preferences.unsupportedConversionMessage
             return
         }
-        guard !busy, let focus = Focus.current(preferSpotlight:true), !focus.secure, !IsSecureEventInputEnabled() else { return }
+        guard !busy, !IsSecureEventInputEnabled(), let focus = Focus.current(preferSpotlight:true), !focus.secure else { return }
         if let selection = focus.selected, !selection.isEmpty, changeCase || !focus.terminal || buffer.convertible.isEmpty {
             replaceSelection(selection, focus:focus, changeCase:changeCase)
             return
@@ -402,11 +744,10 @@ final class KeyboardEngine {
         // Clicks / navigation invalidate the physical buffer, so a pointer selection
         // in an opaque renderer must use the original's clipboard acquisition path.
         if changeCase || (undo == nil && buffer.convertible.isEmpty) {
-            busy = true
+            guard let operation = beginInputOperation() else { return }
             let generation = self.generation
             access.copySelection(from:focus) { [weak self] selection in
-                guard let self else { return }
-                self.busy = false
+                guard let self, self.endInputOperation(operation) else { return }
                 if let selection, self.generation == generation, focus.stillFocused() {
                     self.replaceSelection(selection, focus:focus, changeCase:changeCase)
                 }
@@ -417,29 +758,52 @@ final class KeyboardEngine {
         guard !changeCase else { return }
         if let undo, undo.focus.stillFocused() {
             self.undo = nil
-            performTyped(before:undo.after,after:undo.before,suffix:undo.suffix,appendKey:nil,focus:focus,automatic:false,targetSource:undo.source,countsAsConversion:false)
-            if undo.automatic { registerCancellation(undo.before) }
+            performTyped(before:undo.after,after:undo.before,suffix:undo.suffix,appendKey:nil,focus:focus,
+                         purpose:.undo(learn:undo.automatic ? undo.before : nil),targetSource:undo.source)
             return
         }
         guard let owner, owner.stillFocused(), !buffer.convertible.isEmpty else { settings.message = "Нет выделения или набранного слова для конвертации"; return }
         let word = buffer.convertible, suffix = buffer.suffix
-        performTyped(before:word,after:convert(word),suffix:suffix,appendKey:nil,focus:focus,automatic:false)
+        if suffix.isEmpty { diagnose(.whileTyping, "manualBeforeBoundary", word: word) }
+        let after = convert(word)
+        let rule = manualLearningRule(before: word, after: after)
+        performTyped(before:word,after:after,suffix:suffix,appendKey:nil,focus:focus,purpose:.manual(rule))
+    }
+    func manualLearningRule(before: String, after: String) -> UserRule? {
+        guard before != after, !before.isEmpty, before.count < 32,
+              !after.isEmpty, after.allSatisfy(\.isLetter) else { return nil }
+        return UserRule(text:before,caseSensitive:true,switches:true)
+    }
+
+    func rememberLastManualCorrection() {
+        guard let rule = lastManualRule, !IsSecureEventInputEnabled() else { return }
+        lastManualRule = nil
+        settings.saveExactRule(rule)
     }
     private func replaceSelection(_ selection: String, focus: Focus, changeCase: Bool) {
-        let replacement = changeCase ? LayoutConversion.changeCase(selection) : LayoutConversion.selection(selection,pc:settings.value.russian.contains("Win"))
-        guard replacement != selection, focus.stillFocused() else { return }
-        busy = true; reset()
+        let pc = settings.value.russian.contains("Win")
+        let replacement = changeCase ? LayoutConversion.changeCase(selection) : LayoutConversion.selection(selection,pc:pc)
+        guard replacement != selection, !IsSecureEventInputEnabled(), focus.stillFocused(),
+              let operation = beginInputOperation() else { return }
+        reset()
         let generation = self.generation
+        let manualRule = changeCase ? nil : manualLearningRule(before:selection,after:replacement)
+        let readback: TextEditReadback?
+        if manualRule != nil, let value = focus.value, let range = focus.range, range.length == selection.utf16.count {
+            readback = TextEditReadback(value: value, start: range.location, before: selection, after: replacement)
+        } else {
+            readback = nil
+        }
+        if !changeCase { clearManualRule() }
         // AX setters can report success without generating editor input events.
         // Command-V follows the same editor path as the original, including undo.
         access.paste(replacement,into:focus) { [weak self] ok in
-            guard let self else { return }
-            self.busy = false
+            guard let self, self.endInputOperation(operation) else { return }
             defer { self.drainInput() }
             if ok {
                 self.sound("selection")
                 if !changeCase && self.generation == generation && focus.stillFocused() {
-                    self.recordConversion(automatic: false)
+                    self.completeManualConversion(manualRule, after: readback, in: focus)
                     if self.settings.value.switchAfterSelection { self.switchLayout(silent:true); self.showFeedback(pid:focus.pid,source:Layouts.currentID) }
                 }
             }
@@ -451,7 +815,7 @@ final class KeyboardEngine {
         guard automaticEnabled, settings.value.learning || settings.value.showLearningPrompt else {
             settings.value.learningCounts.removeAll(); return
         }
-        guard word.utf16.count >= 3, !settings.value.rules.contains(where: { $0.text == word }) else { return }
+        guard word.utf16.count >= 3 else { return }
         let count = settings.value.learningCounts[word,default:0] + 1
         settings.value.learningCounts[word] = count
         guard count >= 2 else { return }
@@ -468,51 +832,68 @@ final class KeyboardEngine {
         if suppressFuturePrompts { settings.value.showLearningPrompt = false }
     }
     private func learn(_ word: String) {
-        guard !settings.value.rules.contains(where: { $0.text == word }) else { return }
-        settings.value.rules.append(UserRule(text:word,caseSensitive:true))
-        settings.value.learningCounts.removeValue(forKey:word)
+        settings.saveExactRule(UserRule(text:word,caseSensitive:true))
     }
     @discardableResult
-    func performTyped(before: String, after: String, suffix: String, appendKey: UInt16?, focus: Focus, automatic: Bool, targetSource: String? = nil, undoBefore: String? = nil, countsAsConversion: Bool = true) -> Bool {
-        guard !busy, before != after, focus.stillFocused(), !IsSecureEventInputEnabled() else { return false }
+    private func performTyped(before: String, after: String, suffix: String, appendKey: UInt16?,
+                              appendFlags: CGEventFlags = [], focus: Focus,
+                              purpose: EditPurpose, targetSource: String? = nil, undoBefore: String? = nil) -> Bool {
+        let automatic = purpose.isAutomatic
+        guard !busy, before != after, focus.stillFocused(), !IsSecureEventInputEnabled() else {
+            diagnose(.replacement, busy ? "keyboardBusy" : "replacementPreconditionFailed")
+            return false
+        }
         // Never erase a selection in a normal editor as though it were the buffered tail.
         if !automatic, let selected = focus.selected, !selected.isEmpty, !focus.terminal { reset(); return false }
+        let typedTail = before + suffix
+        var readback: TextEditReadback?
         if !automatic, !focus.terminal, focus.editable, let value = focus.value, let range = focus.range {
-            let ns = value as NSString
-            guard range.length == 0, range.location <= ns.length else { reset(); return false }
-            let prefix = ns.substring(to:range.location)
-            guard prefix.replacingOccurrences(of:"\u{00a0}",with:" ").hasSuffix((before+suffix).replacingOccurrences(of:"\u{00a0}",with:" ")) else { reset(); return false }
+            guard range.length == 0, range.location <= value.utf16.count,
+                  let observation = TextEditReadback(value: value, start: range.location - typedTail.utf16.count,
+                                                     before: typedTail, after: after + suffix) else {
+                reset()
+                return false
+            }
+            readback = observation
         }
         let source = ownerSource.isEmpty ? Layouts.currentID : ownerSource
         let target = targetSource ?? (source == settings.value.english ? settings.value.russian : settings.value.english)
-        let typedTail = before + suffix
-        var spotlightCaret: CFRange?
-        if !automatic, focus.spotlightSearch {
-            // Spotlight can consume the first Backspace to dismiss an inline suggestion.
-            // Select the verified range so typing replaces it without deleting by count.
-            guard let caret = focus.selectTypedTail(typedTail) else {
-                settings.message = "Не удалось выделить набранное слово в Spotlight"
+        let keepsBoundary = suffix == "\n" || suffix == "\t"
+        var originalCaret: CFRange?
+        if !automatic, keepsBoundary || focus.spotlightSearch {
+            // A Return or Tab can submit text or move focus. Undo only a delimiter
+            // verified in the same editor, and leave the delimiter in place.
+            guard (!keepsBoundary || focus.editable),
+                  let caret = focus.selectTypedTail(typedTail, preserving: keepsBoundary ? suffix : "") else {
+                diagnose(.replacement, "typedTailUnavailable")
+                settings.message = keepsBoundary ? "Не удалось отменить исправление в этом поле" : "Не удалось выделить набранное слово в Spotlight"
                 return false
             }
-            spotlightCaret = caret
+            originalCaret = caret
         }
         if automatic { silentSourceChange = target }
         guard Layouts.select(target) else {
-            if let spotlightCaret { _ = focus.setSelection(spotlightCaret) }
+            if let originalCaret { _ = focus.setSelection(originalCaret) }
+            diagnose(.replacement, "inputSourceUnavailable", source:target)
             silentSourceChange = nil; settings.message = "Выбранная раскладка недоступна"; return false
         }
-        busy = true
+        guard let operation = beginInputOperation() else {
+            if let originalCaret { _ = focus.setSelection(originalCaret) }
+            return false
+        }
         fenceCounter &+= 1
         let fence = TextAccess.fenceBase + fenceCounter
-        pendingFence = fence
-        pendingCountedConversion = countsAsConversion ? automatic : nil
+        if case .manual = purpose { clearManualRule() }
+        pendingEdit = (fence, operation, purpose, focus, readback)
         pendingFeedback = (focus.pid,target)
-        if spotlightCaret == nil { access.erase(typedTail.count) }
-        access.replay(after+suffix, layout:target)
-        if let appendKey { access.key(appendKey) }
+        diagnose(.replacement, purpose.diagnosticReason, word: undoBefore ?? before, source:source)
+        if originalCaret == nil { access.erase(typedTail.count) }
+        access.replay(after + (keepsBoundary ? "" : suffix), layout:target)
+        if keepsBoundary { access.key(124) }
+        if let appendKey { access.key(appendKey, flags: appendFlags) }
         buffer.reset(); owner = focus; ownerSource = target
         ownerPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? focus.pid
-        let ending = suffix + (appendKey == 49 ? " " : "")
+        let ending = suffix + (appendKey.flatMap(WordBoundary.init(key:))?.separator ?? "")
         if appendKey == nil && suffix.isEmpty { buffer.append(after) }
         else if appendKey == 49 || suffix == " " { buffer.append(after); buffer.boundary(ending) }
         if settings.value.noRepeatCorrection { buffer.cancelAuto() }
@@ -520,7 +901,7 @@ final class KeyboardEngine {
         undo = (undoBefore ?? before,after,ending,focus,source,automatic)
         sound(automatic ? "auto" : "undo")
         settings.message = "Готов к работе"
-        access.fence(fence)
+        if !access.postControl(fence) { finishEdit(fence, completed: false) }
         // A fence passes the same tap after every replacement event. Later physical
         // input is queued until then, so fast typing cannot overtake the replacement.
         DispatchQueue.main.asyncAfter(deadline:.now()+0.8) { [weak self] in

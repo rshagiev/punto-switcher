@@ -1,6 +1,10 @@
 import AppKit
 import PuntoCore
 
+// This check target feeds events directly to KeyboardEngine without changing macOS.
+private var secureInputEnabled = false
+func IsSecureEventInputEnabled() -> Bool { secureInputEnabled }
+
 @main
 struct SelfLearningChecks {
     let folder: URL
@@ -13,10 +17,22 @@ struct SelfLearningChecks {
         let checks = SelfLearningChecks(folder: folder, resources: resources)
         do {
             try checks.testModifierChordFiresOnlyOnFinalRelease()
+            try checks.testTapInterruptionDiscardsIncompleteShortcut()
+            try checks.testObsoleteReplayDoesNotCompleteNewReplay()
+            try checks.testReplayKeepsQueueOrderWhenBusyAgain()
+            try checks.testMissingReplayReleasesInput()
+            try checks.testMissingReplayKeepsInputAtTheOriginalDestination()
+            try checks.testStaleOperationCannotReleaseNewOperation()
+            try checks.testReplayDoesNotPostIntoSecureInput()
+            try checks.testSecureInputBypassesRecording()
             try checks.testEnabledLearningPersistsCountAndPreventsConversionAfterSecondCancellation()
             try checks.testLearningPromptDeliversOnceAndAcceptingItCreatesAnException()
             try checks.testDecliningResetsCountAndSuppressionStopsFuturePrompts()
-            print("PASS: modifier chord, self-learning persistence, exception application, prompt delivery, acceptance and decline")
+            try checks.testLearnedRussianSpellingKeepsMatchingAfterReload()
+            try checks.testReadbackDistinguishesDeliveryFromEditorChange()
+            try checks.testRememberedManualCorrectionBecomesAnExactRule()
+            try checks.testConversionDiagnosticsAreOptInAndExportInOrder()
+            print("PASS: modifier chords, event tap recovery, Secure Input, self-learning and diagnostic export")
         } catch {
             FileHandle.standardError.write(Data("\(error)\n".utf8))
             exit(EXIT_FAILURE)
@@ -43,6 +59,212 @@ struct SelfLearningChecks {
         try check(!engine.settings.value.automatic)
         _ = engine.handle(release.type, release)
         try check(!engine.settings.value.automatic)
+    }
+
+    func testTapInterruptionDiscardsIncompleteShortcut() throws {
+        guard let events = ConversionChord.events(source: nil),
+              let press = events.first else {
+            throw CheckFailure(line: #line)
+        }
+        let shortGesture = Array(events.prefix(2)) + events.suffix(2)
+        var held: CGEventFlags = [.maskCommand, .maskAlternate, .maskShift]
+        let engine = try makeEngine(learning: false, showPrompt: false, currentModifierFlags: { held })
+        engine.settings.value.shortcuts[1] = Shortcut()
+        engine.settings.value.shortcuts[0] = Shortcut(modifiers: Shortcut.command | Shortcut.option)
+
+        for interruption: CGEventType in [.tapDisabledByTimeout, .tapDisabledByUserInput] {
+            engine.settings.value.automatic = true
+            for event in events.prefix(3) { _ = engine.handle(event.type, event) }
+            _ = engine.handle(interruption, press)
+            for event in events.suffix(3) { _ = engine.handle(event.type, event) }
+            try check(engine.settings.value.automatic)
+            for event in shortGesture { _ = engine.handle(event.type, event) }
+            try check(!engine.settings.value.automatic)
+        }
+
+        engine.settings.value.automatic = true
+        for event in events.prefix(3) { _ = engine.handle(event.type, event) }
+        engine.stop()
+        for event in events.suffix(3) { _ = engine.handle(event.type, event) }
+        try check(engine.settings.value.automatic)
+
+        held = []
+        _ = engine.handle(.tapDisabledByTimeout, press)
+        for event in shortGesture { _ = engine.handle(event.type, event) }
+        try check(!engine.settings.value.automatic)
+    }
+
+    func testObsoleteReplayDoesNotCompleteNewReplay() throws {
+        guard let events = ConversionChord.events(source: nil), let release = events.last else {
+            throw CheckFailure(line: #line)
+        }
+        let held: CGEventFlags = [.maskCommand, .maskAlternate, .maskShift]
+        let engine = try makeEngine(learning: false, showPrompt: false, currentModifierFlags: { held })
+        engine.settings.value.shortcuts[0] = Shortcut(modifiers: Shortcut.command | Shortcut.option)
+        guard let operation = engine.beginInputOperation() else { throw CheckFailure(line: #line) }
+        try check(engine.handle(release.type, release) == nil)
+        try check(engine.handle(events[3].type, events[3]) == nil)
+        try check(engine.endInputOperation(operation))
+        guard let old = engine.prepareReplay() else { throw CheckFailure(line: #line) }
+        _ = engine.handle(.tapDisabledByTimeout, release)
+        guard let current = engine.prepareReplay() else { throw CheckFailure(line: #line) }
+        try check(old != current)
+        try check(replay(old, in: engine) == nil)
+        try check(engine.pendingReplay == current)
+        try check(replay(current, in: engine) != nil)
+        try check(engine.pendingReplay == nil)
+        guard let remaining = engine.prepareReplay() else { throw CheckFailure(line: #line) }
+        try check(replay(remaining, in: engine) != nil)
+        for event in events.suffix(3) { _ = engine.handle(event.type, event) }
+        try check(engine.settings.value.automatic)
+        for event in Array(events.prefix(2)) + events.suffix(2) { _ = engine.handle(event.type, event) }
+        try check(!engine.settings.value.automatic)
+    }
+
+    func testSecureInputBypassesRecording() throws {
+        guard let events = ConversionChord.events(source: nil), let press = events.first else {
+            throw CheckFailure(line: #line)
+        }
+        let engine = try makeEngine(learning: false, showPrompt: false)
+        let original = Shortcut(modifiers: Shortcut.control)
+        engine.settings.value.shortcuts[0] = original
+        engine.settings.value.shortcuts[1] = Shortcut()
+        engine.settings.recording = 0
+        _ = engine.handle(.flagsChanged, press)
+
+        secureInputEnabled = true
+        defer { secureInputEnabled = false }
+        for event in events { try check(engine.handle(event.type, event) != nil) }
+        try check(engine.settings.value.shortcuts[0] == original)
+        try check(engine.settings.recording == 0)
+        try check(engine.shortcutRecorder.changed(0) == nil)
+
+        guard let operation = engine.beginInputOperation() else { throw CheckFailure(line: #line) }
+        press.setIntegerValueField(.eventSourceUserData, value: 42)
+        for event in events { try check(engine.handle(event.type, event) == nil) }
+        secureInputEnabled = false
+        try check(engine.endInputOperation(operation))
+        for originalEvent in events {
+            guard let next = engine.prepareReplay() else { throw CheckFailure(line: #line) }
+            try check(replay(next, in: engine)?.flags == originalEvent.flags)
+        }
+        try check(engine.deferredEvents.isEmpty)
+        try check(engine.settings.value.shortcuts[0] == original)
+        try check(engine.settings.recording == 0)
+
+        for event in events { _ = engine.handle(event.type, event) }
+        try check(engine.settings.value.shortcuts[0] == Shortcut(modifiers: Shortcut.command | Shortcut.option | Shortcut.shift))
+        try check(engine.settings.recording == nil)
+    }
+
+    func testReplayKeepsQueueOrderWhenBusyAgain() throws {
+        guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left),
+              let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: .zero, mouseButton: .left) else {
+            throw CheckFailure(line: #line)
+        }
+        let engine = try makeEngine(learning: false, showPrompt: false)
+        guard let operation = engine.beginInputOperation() else { throw CheckFailure(line: #line) }
+        try check(engine.handle(down.type, down) == nil)
+        try check(engine.handle(up.type, up) == nil)
+        try check(engine.endInputOperation(operation))
+        guard let first = engine.prepareReplay() else { throw CheckFailure(line: #line) }
+        try check(engine.beginInputOperation() != nil)
+        try check(replay(first, in: engine) == nil)
+        try check(engine.deferredEvents.map { $0.event.type } == [.leftMouseDown, .leftMouseUp])
+    }
+
+    func testMissingReplayReleasesInput() throws {
+        var posted: [CGEvent] = []
+        let engine = try makeEngine(learning: false, showPrompt: false,
+                                    access: TextAccess { posted.append($0) }, replayWait: .milliseconds(10),
+                                    captureReplayDestination: { { false } })
+        let key: UInt16 = 47
+        guard let up = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false),
+              let down = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: true),
+              let queued = ConversionChord.events(source: nil)?.first else { throw CheckFailure(line: #line) }
+        down.flags = [.maskCommand]
+        up.flags = [.maskCommand]
+        engine.settings.value.shortcuts[0] = Shortcut(key: key, modifiers: Shortcut.command)
+        try check(engine.handle(.keyDown, down) == nil)
+        guard let operation = engine.beginInputOperation() else { throw CheckFailure(line: #line) }
+        try check(engine.handle(.keyUp, up) == nil)
+        try check(engine.handle(queued.type, queued) == nil)
+        try check(engine.endInputOperation(operation))
+        engine.drainInput()
+        try check(posted.count == 1 && engine.pendingReplay != nil)
+        try waitForReplayToDrain(engine)
+        try check(posted.count == 1)
+
+        try check(engine.handle(.keyDown, down) == nil)
+        try check(engine.suppressedKeys.contains(key))
+        try check(engine.handle(posted[0].type, posted[0]) == nil)
+        try check(engine.suppressedKeys.contains(key))
+        try check(engine.handle(.keyUp, up) == nil)
+        try check(engine.handle(.keyUp, up) != nil)
+    }
+
+    func testMissingReplayKeepsInputAtTheOriginalDestination() throws {
+        var posted: [CGEvent] = []
+        let engine = try makeEngine(learning: false, showPrompt: false,
+                                    access: TextAccess { posted.append($0) }, replayWait: .milliseconds(10),
+                                    captureReplayDestination: { { true } })
+        guard let operation = engine.beginInputOperation() else { throw CheckFailure(line: #line) }
+        for key in [UInt16(0),11,8] {
+            for down in [true,false] {
+                guard let event = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: down) else {
+                    throw CheckFailure(line: #line)
+                }
+                try check(engine.handle(event.type, event) == nil)
+            }
+        }
+        try check(engine.endInputOperation(operation))
+        engine.drainInput()
+        try check(posted.map(\.type) == [.null])
+        try waitForReplayToDrain(engine)
+        try check(posted.dropFirst().map(\.type) == [.keyDown,.keyUp,.keyDown,.keyUp,.keyDown,.keyUp])
+        try check(posted.dropFirst().map { $0.getIntegerValueField(.keyboardEventKeycode) } == [0,0,11,11,8,8])
+        try check(engine.handle(.null, posted[0]) == nil)
+    }
+
+    func testStaleOperationCannotReleaseNewOperation() throws {
+        let engine = try makeEngine(learning: false, showPrompt: false)
+        guard let original = engine.beginInputOperation(), let event = CGEvent(source: nil) else {
+            throw CheckFailure(line: #line)
+        }
+        _ = engine.handle(.tapDisabledByTimeout, event)
+        guard let current = engine.beginInputOperation() else { throw CheckFailure(line: #line) }
+        try check(!engine.endInputOperation(original))
+        try check(engine.busy)
+        engine.appChanged()
+        try check(engine.endInputOperation(current))
+        try check(!engine.busy)
+    }
+
+    func testReplayDoesNotPostIntoSecureInput() throws {
+        var posted = 0
+        let engine = try makeEngine(learning: false, showPrompt: false,
+                                    access: TextAccess { _ in posted += 1 })
+        guard let event = ConversionChord.events(source: nil)?.first,
+              let operation = engine.beginInputOperation() else { throw CheckFailure(line: #line) }
+        try check(engine.handle(event.type, event) == nil)
+        try check(engine.endInputOperation(operation))
+        secureInputEnabled = true
+        defer { secureInputEnabled = false }
+        engine.drainInput()
+        try check(posted == 0 && engine.pendingReplay == nil && engine.deferredEvents.isEmpty)
+    }
+
+    private func replay(_ tag: Int64, in engine: KeyboardEngine) -> CGEvent? {
+        let event = TextAccess.controlEvent(tag)!
+        return engine.handle(event.type, event)
+    }
+
+    private func waitForReplayToDrain(_ engine: KeyboardEngine) throws {
+        let deadline = Date().addingTimeInterval(1)
+        while engine.pendingReplay != nil && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        try check(engine.pendingReplay == nil && engine.deferredEvents.isEmpty)
     }
 
     func testEnabledLearningPersistsCountAndPreventsConversionAfterSecondCancellation() throws {
@@ -132,7 +354,101 @@ struct SelfLearningChecks {
         try check(engine.shouldAutomaticallyConvert(word, completed: true))
     }
 
-    private func makeEngine(learning: Bool, showPrompt: Bool) throws -> KeyboardEngine {
+    func testRememberedManualCorrectionBecomesAnExactRule() throws {
+        let engine = try makeEngine(learning: false, showPrompt: false)
+        let token = "qzqxq"
+        let existing = UserRule(text: token, caseSensitive: true)
+        engine.settings.value.rules = [UserRule(text: "qzq", mode: .prefix), existing]
+        try check(!engine.shouldAutomaticallyConvert(token, completed: true))
+        guard let rule = engine.manualLearningRule(before: token, after: engine.convert(token)) else {
+            throw CheckFailure(line: #line)
+        }
+        try check(engine.manualLearningRule(before: "two words", after: "ецщ цщквы") == nil)
+        try check(engine.manualLearningRule(before: "42", after: "42") == nil)
+        engine.settings.saveExactRule(rule)
+        engine.settings.flush()
+        let reloaded = reload(engine)
+        try check(reloaded.settings.value.rules.count == 2)
+        try check(reloaded.settings.value.rules.first?.id == existing.id)
+        try check(reloaded.shouldAutomaticallyConvert(token, completed: true))
+        try check(!reloaded.shouldAutomaticallyConvert(token, completed: false))
+        try check(!reloaded.shouldAutomaticallyConvert(token + "x", completed: true))
+    }
+
+    func testLearnedRussianSpellingKeepsMatchingAfterReload() throws {
+        let engine = try makeEngine(learning: true, showPrompt: false)
+        engine.ownerSource = engine.settings.value.russian
+        let typed = "руддщё"
+        let dictionarySpelling = engine.normalize(typed)
+        try check(dictionarySpelling != typed)
+        try check(engine.shouldAutomaticallyConvert(typed, completed: true))
+        engine.registerCancellation(typed)
+        engine.registerCancellation(typed)
+        engine.settings.flush()
+
+        let reloaded = reload(engine)
+        reloaded.ownerSource = reloaded.settings.value.russian
+        try check(reloaded.settings.value.rules.first?.text == typed)
+        try check(!reloaded.shouldAutomaticallyConvert(typed, completed: true))
+        try check(!reloaded.shouldAutomaticallyConvert("рудд", completed: false))
+
+        // Existing rules entered in either spelling keep working.
+        reloaded.settings.value.rules = [UserRule(text: dictionarySpelling, caseSensitive: true)]
+        try check(!reloaded.shouldAutomaticallyConvert(typed, completed: true))
+    }
+
+    func testReadbackDistinguishesDeliveryFromEditorChange() throws {
+        let offset = "🙂 ".utf16.count
+        let readback = TextEditReadback(value: "🙂 што\u{00a0}", start: offset, before: "што ", after: "inj ")
+        try check(readback != nil)
+        try check(readback?.confirms("🙂 што ") == false)
+        try check(readback?.confirms("🙂 што inj ") == false)
+        try check(readback?.confirms("🙂 inj следующий текст") == true)
+        try check(TextEditReadback(value: "🙂 unrelated", start: offset, before: "што ", after: "inj ") == nil)
+    }
+
+    func testConversionDiagnosticsAreOptInAndExportInOrder() throws {
+        let engine = try makeEngine(learning: false, showPrompt: false)
+        let diagnostics = engine.conversionDiagnostics
+        let privateToken = "privateWordFixture"
+        diagnostics.record(.keyboard, "beforeOptIn")
+        try check(!diagnostics.hasSession)
+        diagnostics.start()
+        _ = engine.shouldAutomaticallyConvert(privateToken, completed: true, boundary: "space")
+        secureInputEnabled = true
+        _ = engine.shouldAutomaticallyConvert(privateToken, completed: true, boundary: "space")
+        secureInputEnabled = false
+        diagnostics.stop()
+        diagnostics.record(.keyboard, "afterStop")
+        let report = try engine.conversionReport(example: "test → тест")
+        let json = try JSONSerialization.jsonObject(with: report) as? [String: Any]
+        let events = json?["events"] as? [[String: Any]] ?? []
+        try check(json?["schemaVersion"] as? Int == 1)
+        try check(json?["userProvidedExample"] as? String == "test → тест")
+        try check(events.contains { $0["reason"] as? String == "secureInput" && $0["context"] == nil && $0["wordLength"] == nil })
+        let encoded = String(decoding: report, as: UTF8.self)
+        try check(!encoded.contains(privateToken))
+        try check(!encoded.contains("beforeOptIn"))
+        try check(!encoded.contains("afterStop"))
+
+        diagnostics.start()
+        for index in 0..<410 { diagnostics.record(.keyboard, "event\(index)") }
+        diagnostics.record(.keyboard, "secureInput")
+        diagnostics.record(.keyboard, "secureInput")
+        let wrapped = try engine.conversionReport(example: "")
+        let wrappedJSON = try JSONSerialization.jsonObject(with: wrapped) as? [String: Any]
+        let wrappedEvents = wrappedJSON?["events"] as? [[String: Any]] ?? []
+        try check(wrappedJSON?["overwrittenEvents"] as? Int == 11)
+        try check(wrappedJSON?["userProvidedExample"] == nil)
+        try check(wrappedEvents.count == 400)
+        try check(wrappedEvents.first?["reason"] as? String == "event11")
+        try check(wrappedEvents.last?["reason"] as? String == "secureInput")
+    }
+
+    private func makeEngine(learning: Bool, showPrompt: Bool,
+                            currentModifierFlags: @escaping () -> CGEventFlags = { [] },
+                            access: TextAccess = TextAccess(), replayWait: DispatchTimeInterval = .milliseconds(250),
+                            captureReplayDestination: @escaping () -> (() -> Bool) = { { false } }) throws -> KeyboardEngine {
         let folder = self.folder.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
 
@@ -141,15 +457,20 @@ struct SelfLearningChecks {
         preferences.learning = learning
         preferences.showLearningPrompt = showPrompt
         try JSONEncoder().encode(preferences).write(to: folder.appendingPathComponent("settings.json"))
-        return makeEngine(folder: folder)
+        return makeEngine(folder: folder, currentModifierFlags: currentModifierFlags, access: access, replayWait: replayWait,
+                          captureReplayDestination: captureReplayDestination)
     }
 
     private func reload(_ engine: KeyboardEngine) -> KeyboardEngine {
         makeEngine(folder: engine.settings.folder)
     }
 
-    private func makeEngine(folder: URL) -> KeyboardEngine {
-        let engine = KeyboardEngine(settings: Settings(folder: folder), resources: resources)
+    private func makeEngine(folder: URL, currentModifierFlags: @escaping () -> CGEventFlags = { [] },
+                            access: TextAccess = TextAccess(), replayWait: DispatchTimeInterval = .milliseconds(250),
+                            captureReplayDestination: @escaping () -> (() -> Bool) = { { false } }) -> KeyboardEngine {
+        let engine = KeyboardEngine(settings: Settings(folder: folder), resources: resources,
+                                    currentModifierFlags: currentModifierFlags, access: access, replayWait: replayWait,
+                                    captureReplayDestination: captureReplayDestination)
         engine.ownerSource = engine.settings.value.english
         return engine
     }

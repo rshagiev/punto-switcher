@@ -217,12 +217,14 @@ final class LunaCorrection: NSObject, NSWindowDelegate {
                 guard !self.engine.busy, !IsSecureEventInputEnabled(), source.focus.stillFocused(),
                       let current = source.focus.value, self.normalize(current) == self.normalize(expected),
                       let actual = source.focus.range, actual.location == range.location, actual.length == range.length else { self.replacementFailure = "Редактор не подтвердил выделение или сменился фокус."; completion(nil); return }
-                self.engine.reset(); self.engine.busy = true
+                guard let operation = self.engine.beginInputOperation() else { completion(nil); return }
+                self.engine.reset()
                 self.engine.access.paste(text,into:source.focus) { [weak self] ok in
                     guard let self else { return }
-                    self.engine.busy = false
-                    defer { self.engine.drainInput() }
+                    let completed = self.engine.endInputOperation(operation)
+                    defer { if completed { self.engine.drainInput() } }
                     guard self.requestID == id else { return }
+                    guard completed else { completion(nil); return }
                     let desired = (expected as NSString).replacingCharacters(in:NSRange(location:range.location,length:range.length),with:text)
                     guard ok, let value = source.focus.value, self.normalize(value) == self.normalize(desired) else { self.replacementFailure = "Редактор не подтвердил вставку."; completion(nil); return }
                     completion(value)

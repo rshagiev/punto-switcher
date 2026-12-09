@@ -1,5 +1,31 @@
 import AppKit
 import ApplicationServices
+import Carbon
+
+struct TextEditReadback {
+    let start: Int
+    let before: String
+    let after: String
+
+    init?(value: String, start: Int, before: String, after: String) {
+        guard before != after, Self.matches(before, in: value, at: start) else { return nil }
+        self.start = start
+        self.before = before
+        self.after = after
+    }
+
+    func confirms(_ value: String) -> Bool {
+        Self.matches(after, in: value, at: start) && !Self.matches(before, in: value, at: start)
+    }
+
+    private static func matches(_ text: String, in value: String, at start: Int) -> Bool {
+        let value = value as NSString
+        let length = text.utf16.count
+        guard start >= 0, start <= value.length, length <= value.length - start else { return false }
+        return value.substring(with: NSRange(location: start, length: length))
+            .replacingOccurrences(of: "\u{00a0}", with: " ") == text.replacingOccurrences(of: "\u{00a0}", with: " ")
+    }
+}
 
 /// AX is additional evidence, not a prerequisite for observing physical typing.
 /// Some web editors expose their focused field only after accessibility is enabled.
@@ -67,16 +93,18 @@ struct Focus {
         guard let element, let value = AXValueCreate(.cfRange, &selection) else { return false }
         return AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, value) == .success
     }
-    func selectTypedTail(_ text: String) -> CFRange? {
+    func selectTypedTail(_ text: String, preserving suffix: String = "") -> CFRange? {
         guard let value, let caret = range, caret.length == 0, !text.isEmpty else { return nil }
         let query = value as NSString
         let length = text.utf16.count
-        guard caret.location >= length, caret.location <= query.length else { return nil }
+        let selectedLength = length - suffix.utf16.count
+        guard suffix.isEmpty || text.hasSuffix(suffix), selectedLength > 0,
+              caret.location >= length, caret.location <= query.length else { return nil }
         let start = caret.location - length
         let tail = query.substring(with: NSRange(location: start, length: length))
         guard tail.replacingOccurrences(of:"\u{00a0}",with:" ") == text.replacingOccurrences(of:"\u{00a0}",with:" "),
-              setSelection(CFRange(location: start, length: length)) else { return nil }
-        guard let selection = range, selection.location == start, selection.length == length else {
+              setSelection(CFRange(location: start, length: selectedLength)) else { return nil }
+        guard let selection = range, selection.location == start, selection.length == selectedLength else {
             _ = setSelection(caret)
             return nil
         }
@@ -101,19 +129,37 @@ struct Focus {
 
 final class TextAccess {
     static let marker: Int64 = 0x50554e544f4e
-    static let replayMarker: Int64 = 0x50554e544f52
     static let fenceBase: Int64 = 0x505600000000
+    // A replay tag identifies a null wake-up, not a physical input event.
+    static let replayBase: Int64 = 0x505700000000
+    static let replayRange = replayBase..<(replayBase + (1 << 33))
     private let source = CGEventSource(stateID: .privateState)
+    private let postEvent: (CGEvent) -> Void
     private var restoring: (() -> Void)?
-    func fence(_ tag: Int64) {
-        for down in [true,false] {
-            let event = CGEvent(keyboardEventSource:source,virtualKey:0,keyDown:down)
-            event?.flags = []
-            event?.setIntegerValueField(.eventSourceUserData,value:tag)
-            event?.post(tap:.cgSessionEventTap)
-        }
+    private var clipboardGeneration: UInt64 = 0
+    init(postEvent: @escaping (CGEvent) -> Void = { $0.post(tap: .cgSessionEventTap) }) {
+        self.postEvent = postEvent
     }
-    func forward(_ original: CGEvent, throughEngine: Bool) {
+    static func controlEvent(_ tag: Int64) -> CGEvent? {
+        guard let event = CGEvent(source: nil) else { return nil }
+        event.type = .null
+        event.setIntegerValueField(.eventSourceUserData, value: tag)
+        return event
+    }
+
+    @discardableResult
+    func postControl(_ tag: Int64) -> Bool {
+        guard let event = Self.controlEvent(tag) else { return false }
+        postEvent(event)
+        return true
+    }
+    @discardableResult
+    func forward(_ original: CGEvent) -> Bool {
+        guard let event = forwardedEvent(original) else { return false }
+        postEvent(event)
+        return true
+    }
+    func forwardedEvent(_ original: CGEvent) -> CGEvent? {
         // A copied tap event retains WindowServer routing history and may bypass this
         // tap when posted again. Recreate it so replay follows the same ordered path.
         let event: CGEvent?
@@ -136,7 +182,7 @@ final class TextAccess {
                 event?.setIntegerValueField(field,value:original.getIntegerValueField(field))
             }
         }
-        guard let event else { return }
+        guard let event else { return nil }
         event.flags = original.flags
         event.location = original.location
         if type == .keyDown || type == .keyUp {
@@ -147,8 +193,8 @@ final class TextAccess {
                 event.keyboardSetUnicodeString(stringLength:units.count,unicodeString:units)
             }
         }
-        event.setIntegerValueField(.eventSourceUserData,value:throughEngine ? Self.replayMarker : Self.marker)
-        event.post(tap:.cgSessionEventTap)
+        event.setIntegerValueField(.eventSourceUserData,value:Self.marker)
+        return event
     }
     func key(_ code: UInt16, flags: CGEventFlags = []) {
         for down in [true,false] {
@@ -172,9 +218,10 @@ final class TextAccess {
     }
     func erase(_ count: Int) { for _ in 0..<count { key(51) } }
     func paste(_ text: String, into focus: Focus, completion: @escaping (Bool) -> Void) {
-        guard focus.stillFocused(), !focus.secure else { completion(false); return }
+        guard !IsSecureEventInputEnabled(), focus.stillFocused(), !focus.secure else { completion(false); return }
+        finish()
+        let operation = clipboardGeneration
         let board = NSPasteboard.general
-        restoring?()
         let backup = board.pasteboardItems?.map { item in item.types.compactMap { t -> (NSPasteboard.PasteboardType,Data)? in item.data(forType: t).map { (t,$0) } } } ?? []
         board.clearContents(); board.setString(text, forType: .string)
         let owned = board.changeCount
@@ -186,13 +233,18 @@ final class TextAccess {
         }
         restoring = restore
         key(9,flags: .maskCommand)
-        DispatchQueue.main.asyncAfter(deadline: .now()+0.3) { [weak self] in restore(); self?.restoring = nil; completion(true) }
+        DispatchQueue.main.asyncAfter(deadline: .now()+0.3) { [weak self] in
+            guard let self, self.clipboardGeneration == operation else { completion(false); return }
+            self.finish()
+            completion(!IsSecureEventInputEnabled())
+        }
     }
     /// The original uses Command-C, including in editors without AXSelectedText.
     /// Never interpret the old pasteboard as proof that a selection was copied.
     func copySelection(from focus: Focus, completion: @escaping (String?) -> Void) {
-        guard focus.stillFocused(), !focus.secure else { completion(nil); return }
-        restoring?()
+        guard !IsSecureEventInputEnabled(), focus.stillFocused(), !focus.secure else { completion(nil); return }
+        finish()
+        let operation = clipboardGeneration
         let board = NSPasteboard.general
         let backup = board.pasteboardItems?.map { item in item.types.compactMap { t -> (NSPasteboard.PasteboardType,Data)? in item.data(forType:t).map { (t,$0) } } } ?? []
         board.clearContents()
@@ -208,19 +260,24 @@ final class TextAccess {
         }
         restoring = restore
         key(8, flags: .maskCommand)
-        let deadline = Date().addingTimeInterval(0.3)
+        let deadline = DispatchTime.now() + .milliseconds(300)
         func poll() {
-            guard focus.stillFocused() else { restore(); self.restoring = nil; completion(nil); return }
+            guard self.clipboardGeneration == operation else { completion(nil); return }
+            guard !IsSecureEventInputEnabled(), focus.stillFocused() else { self.finish(); completion(nil); return }
             if board.changeCount != emptyCount {
                 ownedCount = board.changeCount
                 let copied = board.string(forType:.string)
-                restore(); self.restoring = nil
+                self.finish()
                 completion(copied?.isEmpty == false ? copied : nil)
-            } else if Date() < deadline {
+            } else if DispatchTime.now() < deadline {
                 DispatchQueue.main.asyncAfter(deadline:.now()+0.015, execute:poll)
-            } else { restore(); self.restoring = nil; completion(nil) }
+            } else { self.finish(); completion(nil) }
         }
         DispatchQueue.main.asyncAfter(deadline:.now()+0.005, execute:poll)
     }
-    func finish() { restoring?(); restoring = nil }
+    func finish() {
+        clipboardGeneration &+= 1
+        restoring?()
+        restoring = nil
+    }
 }

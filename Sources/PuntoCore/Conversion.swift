@@ -81,6 +81,13 @@ public struct OriginalRule: Sendable {
 }
 
 public final class AutoRules {
+    public enum Decision: String {
+        case invalidWord, userRuleAllows, userRuleBlocks, triggerMissing, pendingUserRule
+        case dictionaryAllows, dictionaryBlocks, dictionaryMiss
+
+        public var converts: Bool { self == .userRuleAllows || self == .dictionaryAllows }
+    }
+
     private var rules: [OriginalRule] = []
     private var triggers: Set<String> = []
     private var sensitive: [String: [(Int,Int)]] = [:]
@@ -96,23 +103,35 @@ public final class AutoRules {
     }
     public var count: Int { rules.count }
     public func shouldConvert(_ word: String, completed: Bool, userRules: [UserRule]) -> Bool {
-        guard !word.isEmpty, word.count < 256 else { return false }
-        for rule in userRules where (completed || rule.mode == .prefix || rule.mode == .regex) && rule.matches(word) { return rule.switches }
+        decision(for: word, completed: completed, userRules: userRules).converts
+    }
+
+    public func decision(for word: String, completed: Bool, userRules: [UserRule], typedWord: String? = nil) -> Decision {
+        guard !word.isEmpty, word.count < 256 else { return .invalidWord }
+        let typed = typedWord ?? word
+        for rule in userRules where completed || rule.mode == .prefix || rule.mode == .regex {
+            // Exact rules can contain what the user typed on the Apple keyboard.
+            // Keep matching the dictionary spelling for rules saved in that form.
+            if rule.matches(word) || (rule.mode == .exact && typed != word && rule.matches(typed)) {
+                return rule.switches ? .userRuleAllows : .userRuleBlocks
+            }
+        }
         if !completed {
-            guard triggers.contains(word.lowercased()) else { return false }
+            guard triggers.contains(word.lowercased()) else { return .triggerMissing }
             // Before accepting a trigger the original checks whether the typed prefix
             // could still grow into an active literal user rule. Contains rules are
             // evaluated on completion; they must not suppress a trigger mid-word.
             for rule in userRules where rule.enabled && rule.valid && rule.mode != .regex {
                 let a = rule.caseSensitive ? rule.text : rule.text.lowercased()
                 let b = rule.caseSensitive ? word : word.lowercased()
-                if a.hasPrefix(b) { return false }
+                let typedPrefix = rule.caseSensitive ? typed : typed.lowercased()
+                if a.hasPrefix(b) || (rule.mode == .exact && a.hasPrefix(typedPrefix)) { return .pendingUserRule }
             }
             // A trigger is a shortcut for checking a token early. Require the
             // ordinary dictionary to agree before switching during typing.
         }
         // Select the earliest matching rule, preserving the original's A / E / ordinary ordering.
-        var best = Int.max, decision = false
+        var best = Int.max, decision = Decision.dictionaryMiss
         func scan(_ text: String, index: [String: [(Int,Int)]]) {
             let chars = Array(text)
             for start in chars.indices {
@@ -124,7 +143,7 @@ public final class AutoRules {
                         if flags & 4 != 0 && (start != 0 || end != chars.count-1) { continue }
                         if flags & 4 == 0 && flags & 2 != 0 && start != 0 { continue }
                         if flags & 4 != 0 && flags & 128 != 0 && flags & 16 == 0 { continue }
-                        best = rank; decision = flags & 16 == 0
+                        best = rank; decision = flags & 16 == 0 ? .dictionaryAllows : .dictionaryBlocks
                     }
                 }
             }

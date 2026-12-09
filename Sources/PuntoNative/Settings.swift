@@ -43,6 +43,7 @@ final class Settings: ObservableObject {
     @Published var message = ""
     @Published var recording: Int?
     @Published var loginError = ""
+    @Published var showConversionDiagnostics = false
     let folder: URL
     let activity: LocalActivity
     let existingInstall: Bool
@@ -116,6 +117,21 @@ final class Settings: ObservableObject {
     func setLogin(_ enabled: Bool) {
         do { if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }; loginError = "" }
         catch { loginError = error.localizedDescription }
+    }
+
+    func saveExactRule(_ rule: UserRule) {
+        var updated = value
+        // The confirmed exact rule takes precedence over broader matching rules.
+        if let match = updated.rules.firstIndex(where: { $0.text == rule.text && $0.mode == .exact && $0.caseSensitive }) {
+            var existing = updated.rules.remove(at: match)
+            existing.switches = rule.switches
+            existing.enabled = true
+            updated.rules.insert(existing, at: 0)
+        } else {
+            updated.rules.insert(rule, at: 0)
+        }
+        updated.learningCounts.removeValue(forKey: rule.text)
+        value = updated
     }
     static func importOriginal() -> Preferences {
         var p = Preferences()

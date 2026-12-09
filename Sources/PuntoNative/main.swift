@@ -146,6 +146,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let auto = item("Автопереключение по умолчанию", icon: "arrow.left.arrow.right", #selector(toggleAuto))
         auto.state = settings.value.automatic ? .on : .off
         menu.addItem(auto)
+        if engine.lastManualRule != nil {
+            menu.addItem(item("Запомнить исправление", icon: "text.badge.plus", #selector(rememberManualCorrection)))
+        }
         let sounds = item("Звуковые эффекты", icon: "speaker.wave.2", #selector(toggleSound))
         sounds.state = settings.value.sound ? .on : .off
         menu.addItem(sounds)
@@ -162,6 +165,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         menu.addItem(.separator())
         menu.addItem(item("Настройки…", icon: "gearshape", #selector(showSettings), key: ","))
         menu.addItem(item("О программе", icon: "info.circle", #selector(showAbout)))
+        let recordingDiagnostics = engine.conversionDiagnostics.isRecording
+        let diagnostics = item(recordingDiagnostics ? "Диагностика — идёт запись…" : "Диагностика…",
+                               icon: recordingDiagnostics ? "record.circle" : "stethoscope", #selector(showConversionDiagnostics))
+        menu.addItem(diagnostics)
         let github = item(SupportMenuRow.title, icon: "star", #selector(openSupportLink))
         supportMenuItem = github
         menu.addItem(github)
@@ -234,6 +241,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc func lastCorrection() { correction.showLast() }
+    @objc private func rememberManualCorrection() { engine.rememberLastManualCorrection() }
     @objc func toggleAuto() { settings.value.automatic.toggle(); engine.reset() }
     @objc func toggleSound() { settings.value.sound.toggle() }
     @objc private func toggleAppCard(_ sender: NSMenuItem) {
@@ -316,6 +324,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc func showAbout() { openSettings(section: "О программе") }
+    @objc private func showConversionDiagnostics() {
+        openSettings(section: "О программе")
+        settings.showConversionDiagnostics = true
+    }
     @objc func showSettings() { openSettings(section: settings.running ? "Сегодня" : "Основные") }
     private func openSettings(section: String) {
         support.closePopover()
