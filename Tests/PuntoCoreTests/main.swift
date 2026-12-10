@@ -9,6 +9,88 @@ final class CoreTests {
             XCTAssertEqual(LayoutConversion.convert(output,toRussian:false),input)
         }
     }
+    func testTrailingPunctuation() {
+        for (input, word, suffix) in [
+            ("ghbdtn,", "ghbdtn", ","), ("ghbdtn.", "ghbdtn", "."),
+            ("ghbdtn...", "ghbdtn", "..."), ("k.,jdm", "k.,jdm", ""),
+            ("hf,jnf", "hf,jnf", ""), ("руддщ,", "руддщ", ","),
+            ("бюро", "бюро", ""), (",", "", ","), ("", "", "")
+        ] {
+            let result = TrailingPunctuation.split(input)
+            XCTAssertEqual(result.word, word)
+            XCTAssertEqual(result.suffix, suffix)
+        }
+    }
+
+    func testPunctuationUserRulePriority() {
+        let rules = AutoRules(dictionary: "_B ghb")
+        func candidate(_ text: String, _ userRules: [UserRule]) -> String? {
+            let result = TrailingPunctuation.conversionCandidate(text, decision: {
+                rules.decision(for: $0, completed: true, userRules: userRules)
+            }, shouldConvert: { rules.shouldConvert($0, completed: true, userRules: userRules) })
+            return result.map { LayoutConversion.convert($0.word, toRussian: true) + $0.suffix }
+        }
+        XCTAssertEqual(candidate("ghbdtn,", []), "привет,")
+        for mode: UserRule.Mode in [.exact, .prefix, .contains, .regex] {
+            XCTAssertNil(candidate("ghbdtn,", [UserRule(text: "ghbdtn,", mode: mode)]))
+        }
+        XCTAssertEqual(candidate("pk.,", [UserRule(text: "pk.,", switches: true)]), "злюб")
+        XCTAssertEqual(candidate("ghbdtn,", [UserRule(text: "ghbdtn,", switches: true)]), "приветб")
+        XCTAssertNil(candidate("ghbdtn,", [UserRule(text: "ghbdtn")]))
+        XCTAssertNil(candidate(",", []))
+    }
+
+    func testEarlyCorrectionPunctuationUndo() {
+        for pc in [false, true] {
+            for toRussian in [false, true] {
+                let before = toRussian ? "ghb" : "рудд"
+                let after = LayoutConversion.convert(before, toRussian: toRussian, pc: pc)
+                let continuation = toRussian ? "вет,..." : "o,..."
+                let restored = before + TrailingPunctuation.originalContinuation(continuation) {
+                    LayoutConversion.convert($0, toRussian: !toRussian, pc: pc)
+                }
+                let displayed = after + continuation
+                XCTAssertTrue(restored.hasSuffix(",..."))
+                let learningWord = String(restored.dropLast(TrailingPunctuation.split(displayed).suffix.count))
+                XCTAssertEqual(learningWord, toRussian ? "ghbdtn" : "руддщ")
+            }
+        }
+    }
+
+    func testBundledPunctuationCandidates(_ rules: AutoRules) {
+        for pc in [false, true] {
+            for toRussian in [false, true] {
+                func normalize(_ word: String, russian: Bool) -> String {
+                    guard russian && !pc else { return word }
+                    let map = Dictionary(uniqueKeysWithValues: zip(Array(LayoutConversion.russian), Array(LayoutConversion.russianPC)))
+                    return String(word.map { map[$0] ?? $0 })
+                }
+                func decision(_ word: String) -> AutoRules.Decision {
+                    rules.decision(for: normalize(word, russian: !toRussian), completed: true, userRules: [], typedWord: word)
+                }
+                func accepts(_ word: String) -> Bool {
+                    let d = decision(word)
+                    guard d.converts else { return false }
+                    let converted = LayoutConversion.convert(word, toRussian: toRussian, pc: pc)
+                    return d != .dictionaryAllows || !rules.shouldConvert(normalize(converted, russian: toRussian), completed: true, userRules: [])
+                }
+                let cases = toRussian ? [
+                    ("ghbdtn,", "привет,"), ("ghbdtn.", "привет."), ("ghbdtn...", "привет..."),
+                    ("k.,jdm", "любовь"), ("hf,jnf", "работа"), (".uj", "юго"),
+                    ("hello,", "hello,"), ("hello.", "hello."), ("3.14", "3.14"), ("example.com", "example.com")
+                ] : [
+                    ("руддщ,", "hello,"), ("руддщ.", "hello."), ("привет,", "привет,"),
+                    ("любовь.", "любовь."), ("бюро", "бюро")
+                ]
+                for (input, expected) in cases {
+                    let candidate = TrailingPunctuation.conversionCandidate(input, decision: decision, shouldConvert: accepts)
+                    let actual = candidate.map { LayoutConversion.convert($0.word, toRussian: toRussian, pc: pc) + $0.suffix } ?? input
+                    XCTAssertEqual(actual, expected)
+                }
+            }
+        }
+    }
+
     func testSelectionKeepsWhitespaceAndEmoji() {
         XCTAssertEqual(LayoutConversion.selection("ghbdtn\tруддщ\n🙂"),"привет\thello\n🙂")
         XCTAssertEqual(LayoutConversion.selection("  Ghbdtn  "),"  Привет  ")
@@ -112,6 +194,9 @@ func XCTAssertEqual<T: Equatable>(_ a: T, _ b: T, file: StaticString = #filePath
 func XCTAssertNil<T>(_ value: T?, file: StaticString = #filePath, line: UInt = #line) { precondition(value == nil, "Expected nil at \(file):\(line)"); checks += 1 }
 let tests = CoreTests()
 tests.testRussianKeyboardAndPunctuation()
+tests.testTrailingPunctuation()
+tests.testPunctuationUserRulePriority()
+tests.testEarlyCorrectionPunctuationUndo()
 tests.testSelectionKeepsWhitespaceAndEmoji()
 tests.testCaseToggle()
 tests.testChordAfterOrdinaryTyping()
@@ -127,6 +212,7 @@ print("PASS: \(checks) assertions")
 let root = URL(fileURLWithPath:FileManager.default.currentDirectoryPath)
 if let dictionary = try? String(contentsOf:root.appendingPathComponent("Resources/ps.dat.txt"),encoding:.utf8), let triggers = try? String(contentsOf:root.appendingPathComponent("Resources/triggers.dat.txt"),encoding:.utf8) {
     let actual = AutoRules(dictionary:dictionary,triggers:triggers)
+    tests.testBundledPunctuationCandidates(actual)
     for word in ["DSL","dsl"] {
         XCTAssertFalse(actual.shouldConvert(word,completed:false,userRules:[]))
     }

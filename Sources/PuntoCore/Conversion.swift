@@ -31,6 +31,39 @@ public enum LayoutConversion {
     }
 }
 
+/// Resolves only trailing comma/period ambiguity; internal physical keys stay intact.
+public enum TrailingPunctuation {
+    public static func split(_ text: String) -> (word: String, suffix: String) {
+        let suffix = text.reversed().prefix { $0 == "," || $0 == "." }
+        return (String(text.dropLast(suffix.count)), String(suffix.reversed()))
+    }
+
+    public static func conversionCandidate(
+        _ text: String,
+        decision: (String) -> AutoRules.Decision,
+        shouldConvert: (String) -> Bool
+    ) -> (word: String, suffix: String)? {
+        let whole = decision(text)
+        // A whole-token user rule wins over any punctuation interpretation.
+        guard whole != .userRuleBlocks else { return nil }
+        let parts = split(text)
+        if whole != .userRuleAllows, !parts.word.isEmpty, !parts.suffix.isEmpty {
+            guard decision(parts.word) != .userRuleBlocks else { return nil }
+            if shouldConvert(parts.word) {
+                // Dictionary prefix/substring matches cannot establish that a final
+                // comma or period is a letter. Prefer the independently accepted stem.
+                return parts
+            }
+        }
+        return shouldConvert(text) ? (text, "") : nil
+    }
+
+    /// After an early correction, visible punctuation belongs to both undo texts.
+    public static func originalContinuation(_ text: String, convert: (String) -> String) -> String {
+        text.map { $0 == "," || $0 == "." ? String($0) : convert(String($0)) }.joined()
+    }
+}
+
 public struct UserRule: Codable, Identifiable, Equatable {
     public var id = UUID()
     public var text: String

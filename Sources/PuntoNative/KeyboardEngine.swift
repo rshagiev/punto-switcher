@@ -24,7 +24,7 @@ final class KeyboardEngine {
     var owner: Focus?
     var ownerPID: pid_t = 0
     var ownerSource = ""
-    var undo: (before: String, after: String, suffix: String, focus: Focus, source: String, automatic: Bool)?
+    var undo: (before: String, after: String, suffix: String, focus: Focus, source: String, automatic: Bool, learningWord: String?)?
     var justConverted = false
     private var operationCounter: UInt64 = 0
     private var inputOperation: UInt64?
@@ -563,10 +563,7 @@ final class KeyboardEngine {
         // The original obtains text from keycode + modifiers + the active TIS layout.
         let text = Layouts.text(key, flags: event.flags)
         guard !text.isEmpty, !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { reset(); return event }
-        if var previous = undo, previous.suffix.isEmpty {
-            previous.before += LayoutConversion.convert(text,toRussian:previous.source == settings.value.russian,pc:settings.value.russian.contains("Win"))
-            previous.after += text; undo = previous
-        } else { undo = nil }
+        extendUndo(with: text)
         justConverted = false
         buffer.append(text); settings.activity.typed(text.count); sound("keystroke")
         // The triggering key has not reached the editor yet. Suppress it and replay
@@ -584,6 +581,20 @@ final class KeyboardEngine {
         }
         return event
     }
+    func extendUndo(with text: String) {
+        if var previous = undo, previous.suffix.isEmpty {
+            let toRussian = previous.source == settings.value.russian
+            let pc = settings.value.russian.contains("Win")
+            let restore = { LayoutConversion.convert($0,toRussian:toRussian,pc:pc) }
+            previous.before += previous.automatic ? TrailingPunctuation.originalContinuation(text, convert: restore) : restore(text)
+            previous.after += text
+            if previous.automatic {
+                previous.learningWord = String(previous.before.dropLast(TrailingPunctuation.split(previous.after).suffix.count))
+            }
+            undo = previous
+        } else { undo = nil }
+    }
+
     private enum WordBoundary: String {
         case space, enter, tab
 
@@ -617,17 +628,22 @@ final class KeyboardEngine {
             diagnose(.boundary, reason, word: word, boundary: boundary.rawValue, source: source)
             return false
         }
-        guard shouldAutomaticallyConvert(word,completed:true,boundary:boundary.rawValue,source:source) else { return false }
+        guard word.count < 32,
+              let candidate = TrailingPunctuation.conversionCandidate(word, decision: {
+                  rules.decision(for:normalize($0),completed:true,userRules:settings.value.rules,typedWord:$0)
+              }, shouldConvert: {
+                  shouldAutomaticallyConvert($0,completed:true,boundary:boundary.rawValue,source:source)
+              }) else { return false }
         guard let owner, owner.stillFocused() else {
             diagnose(.boundary, "focusChanged", word: word, boundary: boundary.rawValue, source: source)
             return false
         }
-        let converted = convert(word)
+        let converted = convert(candidate.word) + candidate.suffix
         guard converted != word else {
             diagnose(.boundary, "unchangedAfterMapping", word: word, boundary: boundary.rawValue, source: source)
             return false
         }
-        return performTyped(before:word,after:converted,suffix:"",appendKey:key,appendFlags:flags,focus:owner,purpose:.automatic)
+        return performTyped(before:word,after:converted,suffix:"",appendKey:key,appendFlags:flags,focus:owner,purpose:.automatic,learningWord:candidate.word)
     }
 
     func shouldAutomaticallyConvert(_ word: String, completed: Bool, boundary: String? = nil, source: String? = nil) -> Bool {
@@ -759,7 +775,7 @@ final class KeyboardEngine {
         if let undo, undo.focus.stillFocused() {
             self.undo = nil
             performTyped(before:undo.after,after:undo.before,suffix:undo.suffix,appendKey:nil,focus:focus,
-                         purpose:.undo(learn:undo.automatic ? undo.before : nil),targetSource:undo.source)
+                         purpose:.undo(learn:undo.automatic ? (undo.learningWord ?? undo.before) : nil),targetSource:undo.source)
             return
         }
         guard let owner, owner.stillFocused(), !buffer.convertible.isEmpty else { settings.message = "Нет выделения или набранного слова для конвертации"; return }
@@ -837,7 +853,7 @@ final class KeyboardEngine {
     @discardableResult
     private func performTyped(before: String, after: String, suffix: String, appendKey: UInt16?,
                               appendFlags: CGEventFlags = [], focus: Focus,
-                              purpose: EditPurpose, targetSource: String? = nil, undoBefore: String? = nil) -> Bool {
+                              purpose: EditPurpose, targetSource: String? = nil, undoBefore: String? = nil, learningWord: String? = nil) -> Bool {
         let automatic = purpose.isAutomatic
         guard !busy, before != after, focus.stillFocused(), !IsSecureEventInputEnabled() else {
             diagnose(.replacement, busy ? "keyboardBusy" : "replacementPreconditionFailed")
@@ -898,7 +914,7 @@ final class KeyboardEngine {
         else if appendKey == 49 || suffix == " " { buffer.append(after); buffer.boundary(ending) }
         if settings.value.noRepeatCorrection { buffer.cancelAuto() }
         justConverted = true
-        undo = (undoBefore ?? before,after,ending,focus,source,automatic)
+        undo = (undoBefore ?? before,after,ending,focus,source,automatic,learningWord)
         sound(automatic ? "auto" : "undo")
         settings.message = "Готов к работе"
         if !access.postControl(fence) { finishEdit(fence, completed: false) }
