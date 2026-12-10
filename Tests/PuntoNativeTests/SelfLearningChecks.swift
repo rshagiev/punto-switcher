@@ -16,6 +16,7 @@ struct SelfLearningChecks {
         let resources = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
         let checks = SelfLearningChecks(folder: folder, resources: resources)
         do {
+            try checks.testEarlyCorrectionKeepsPunctuationInUndo()
             try checks.testModifierChordFiresOnlyOnFinalRelease()
             try checks.testTapInterruptionDiscardsIncompleteShortcut()
             try checks.testObsoleteReplayDoesNotCompleteNewReplay()
@@ -40,6 +41,31 @@ struct SelfLearningChecks {
     }
 
     private let word = "ghbdtn"
+
+    func testEarlyCorrectionKeepsPunctuationInUndo() throws {
+        let engine = try makeEngine(learning: true, showPrompt: false)
+        let focus = Focus(pid: ProcessInfo.processInfo.processIdentifier, element: nil, window: nil, appID: "test.fixture")
+        for russian in ["com.apple.keylayout.Russian", "com.apple.keylayout.RussianWin"] {
+            engine.settings.value.russian = russian
+            for toRussian in [true, false] {
+                let source = toRussian ? engine.settings.value.english : russian
+                engine.ownerSource = source
+                engine.undo = (toRussian ? "ghb" : "рудд", toRussian ? "при" : "hell", "", focus, source, true, nil)
+                for character in (toRussian ? "вет,..." : "o,...") {
+                    engine.extendUndo(with: String(character))
+                }
+                try check(engine.undo?.before == (toRussian ? "ghbdtn,..." : "руддщ,..."))
+                try check(engine.undo?.after == (toRussian ? "привет,..." : "hello,..."))
+                try check(engine.undo?.learningWord == (toRussian ? "ghbdtn" : "руддщ"))
+                engine.registerCancellation(engine.undo!.learningWord!)
+                try check(engine.settings.value.learningCounts[engine.undo!.before] == nil)
+                // Input following a delivered boundary must invalidate the previous edit.
+                engine.undo!.suffix = " "
+                engine.extendUndo(with: "x")
+                try check(engine.undo == nil)
+            }
+        }
+    }
 
     func testModifierChordFiresOnlyOnFinalRelease() throws {
         let engine = try makeEngine(learning: false, showPrompt: false)
