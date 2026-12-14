@@ -34,7 +34,7 @@ assert (framework/'Versions/Current/Updater.app/Contents/Info.plist').is_file()
 assert not (framework/'Versions/Current/XPCServices').exists()
 resources=app/'Contents/Resources'
 assert (resources/'Sparkle-LICENSE.txt').is_file()
-for source in [Path('Resources/ps.dat.txt'),Path('Resources/triggers.dat.txt'),*Path('Resources/Sounds').glob('*.wav')]:
+for source in [Path('Resources/endings.dat.txt'),Path('Resources/russian-words-LICENSE.txt'),Path('Resources/ps.dat.txt'),Path('Resources/triggers.dat.txt'),*Path('Resources/Sounds').glob('*.wav')]:
  assert (resources/source.name).read_bytes()==source.read_bytes(), source
 assert not list(app.rglob('settings.json'))
 assert not list(app.rglob('auth.json'))
