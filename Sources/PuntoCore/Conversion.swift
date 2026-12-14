@@ -33,6 +33,22 @@ public enum LayoutConversion {
 
 /// Resolves only trailing comma/period ambiguity; internal physical keys stay intact.
 public enum TrailingPunctuation {
+    public struct Endings {
+        private let words: Set<String>
+
+        public init(resources: URL) {
+            let url = resources.appendingPathComponent("endings.dat.txt")
+            let data = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+            words = Set(data.split(separator: "\n").map(String.init))
+        }
+
+        public func contains(_ converted: String) -> Bool {
+            // With a missing resource preserve the original physical mapping.
+            words.isEmpty || words.contains(converted.lowercased().replacingOccurrences(of: "ё", with: "е"))
+        }
+    }
+
+
     public static func split(_ text: String) -> (word: String, suffix: String) {
         let suffix = text.reversed().prefix { $0 == "," || $0 == "." }
         return (String(text.dropLast(suffix.count)), String(suffix.reversed()))
@@ -40,22 +56,27 @@ public enum TrailingPunctuation {
 
     public static func conversionCandidate(
         _ text: String,
+        isRussianWord: (String) -> Bool = { _ in false },
         decision: (String) -> AutoRules.Decision,
         shouldConvert: (String) -> Bool
     ) -> (word: String, suffix: String)? {
-        let whole = decision(text)
-        // A whole-token user rule wins over any punctuation interpretation.
-        guard whole != .userRuleBlocks else { return nil }
-        let parts = split(text)
-        if whole != .userRuleAllows, !parts.word.isEmpty, !parts.suffix.isEmpty {
-            guard decision(parts.word) != .userRuleBlocks else { return nil }
-            if shouldConvert(parts.word) {
-                // Dictionary prefix/substring matches cannot establish that a final
-                // comma or period is a letter. Prefer the independently accepted stem.
-                return parts
-            }
+        guard text.last == "," || text.last == "." else {
+            return shouldConvert(text) ? (text, "") : nil
         }
-        return shouldConvert(text) ? (text, "") : nil
+        // Keep the longest known spelling, including a letter before punctuation
+        // (pyf., → знаю,). A dictionary hit never authorizes switching by itself.
+        var word = text
+        while !word.isEmpty {
+            let rule = decision(word)
+            if rule == .userRuleBlocks { return nil }
+            let hasEnding = word.last == "," || word.last == "."
+            if rule == .userRuleAllows || !hasEnding || isRussianWord(word) {
+                if shouldConvert(word) { return (word, String(text.dropFirst(word.count))) }
+                break
+            }
+            word.removeLast()
+        }
+        return word != text && shouldConvert(text) ? (text, "") : nil
     }
 
     /// After an early correction, visible punctuation belongs to both undo texts.

@@ -9,7 +9,7 @@ if [[ -n "$feed_url" || -n "$public_key" ]]; then
         exit 1
     fi
 fi
-version="${PUNTO_VERSION:-2.0.12}"
+version="${PUNTO_VERSION:-2.0.13}"
 analytics_token="${PUNTO_POSTHOG_PROJECT_TOKEN:-}"
 if [[ -n "$analytics_token" && ! "$analytics_token" =~ ^phc_[A-Za-z0-9_-]+$ ]]; then
     echo 'PUNTO_POSTHOG_PROJECT_TOKEN must be a PostHog project capture token.' >&2
@@ -33,7 +33,7 @@ cp "$sparkle_artifact/LICENSE" "$app/Contents/Resources/Sparkle-LICENSE.txt"
 # Punto is unsandboxed and uses Sparkle's default in-process downloader and installer launcher.
 rm -rf "$framework/Versions/Current/XPCServices" "$framework/XPCServices"
 cp "$bin_dir/PuntoNative" "$app/Contents/MacOS/PuntoNative"
-cp Resources/AppIcon.icns Resources/*.dat.txt Resources/oracle-resources.json "$app/Contents/Resources/"
+cp Resources/russian-words-LICENSE.txt Resources/AppIcon.icns Resources/*.dat.txt Resources/oracle-resources.json "$app/Contents/Resources/"
 cp Resources/Sounds/*.wav "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

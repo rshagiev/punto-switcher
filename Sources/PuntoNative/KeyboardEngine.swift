@@ -17,6 +17,7 @@ final class KeyboardEngine {
     let conversionDiagnostics = ConversionDiagnostics()
     var pendingFeedback: (pid:pid_t,source:String)?
     let rules: AutoRules
+    let endings: TrailingPunctuation.Endings
     var tap: CFMachPort?
     var tapSource: CFRunLoopSource?
     var buffer = TypingBuffer()
@@ -96,6 +97,7 @@ final class KeyboardEngine {
         self.replayWait = replayWait
         self.captureReplayDestination = captureReplayDestination
         let root = resources ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("Resources")
+        endings = .init(resources: root)
         rules = AutoRules(dictionary: (try? String(contentsOf: root.appendingPathComponent("ps.dat.txt"), encoding: .utf8)) ?? "", triggers: (try? String(contentsOf: root.appendingPathComponent("triggers.dat.txt"), encoding: .utf8)) ?? "")
         lastApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
         lastInputSource = Layouts.currentID
@@ -628,8 +630,13 @@ final class KeyboardEngine {
             diagnose(.boundary, reason, word: word, boundary: boundary.rawValue, source: source)
             return false
         }
-        guard word.count < 32,
-              let candidate = TrailingPunctuation.conversionCandidate(word, decision: {
+        guard word.count < 32 else {
+            diagnose(.boundary, "wordTooLong", word: word, boundary: boundary.rawValue, source: source)
+            return false
+        }
+        guard let candidate = TrailingPunctuation.conversionCandidate(word, isRussianWord: {
+                  ownerSource == settings.value.english && endings.contains(convert($0))
+              }, decision: {
                   rules.decision(for:normalize($0),completed:true,userRules:settings.value.rules,typedWord:$0)
               }, shouldConvert: {
                   shouldAutomaticallyConvert($0,completed:true,boundary:boundary.rawValue,source:source)

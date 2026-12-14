@@ -58,6 +58,7 @@ final class CoreTests {
     }
 
     func testBundledPunctuationCandidates(_ rules: AutoRules) {
+        let endings = TrailingPunctuation.Endings(resources: URL(fileURLWithPath: "Resources"))
         for pc in [false, true] {
             for toRussian in [false, true] {
                 func normalize(_ word: String, russian: Bool) -> String {
@@ -76,14 +77,19 @@ final class CoreTests {
                 }
                 let cases = toRussian ? [
                     ("ghbdtn,", "привет,"), ("ghbdtn.", "привет."), ("ghbdtn...", "привет..."),
-                    ("k.,jdm", "любовь"), ("hf,jnf", "работа"), (".uj", "юго"),
+                    ("pyf.", "знаю"), ("Pyf.,", "Знаю,"), ("pyf....", "знаю..."),
+                    ("ltkf.", "делаю"), ("[kt,", "хлеб"), ("[kt,.", "хлеб."),
+                    ("regk.", "куплю"), ("xbnf.", "читаю"), ("ctvm.", "семью"),
+                    ("ntcn,", "тест,"), ("crf;e,", "скажу,"), ("k.,jdm", "любовь"), ("hf,jnf", "работа"), (".uj", "юго"),
                     ("hello,", "hello,"), ("hello.", "hello."), ("3.14", "3.14"), ("example.com", "example.com")
                 ] : [
                     ("руддщ,", "hello,"), ("руддщ.", "hello."), ("привет,", "привет,"),
                     ("любовь.", "любовь."), ("бюро", "бюро")
                 ]
                 for (input, expected) in cases {
-                    let candidate = TrailingPunctuation.conversionCandidate(input, decision: decision, shouldConvert: accepts)
+                    let candidate = TrailingPunctuation.conversionCandidate(input, isRussianWord: {
+                        toRussian && endings.contains(LayoutConversion.convert($0, toRussian: true, pc: pc))
+                    }, decision: decision, shouldConvert: accepts)
                     let actual = candidate.map { LayoutConversion.convert($0.word, toRussian: toRussian, pc: pc) + $0.suffix } ?? input
                     XCTAssertEqual(actual, expected)
                 }
