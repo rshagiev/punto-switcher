@@ -38,6 +38,7 @@ struct Preferences: Codable {
 final class Settings: ObservableObject {
     @Published var value: Preferences { didSet { save() } }
     @Published var selectedSection = "Основные"
+    @Published var pendingPermission: KeyboardPermission?
     @Published var keyboardBlocker: KeyboardStartBlocker?
     @Published var running = false
     @Published var message = ""

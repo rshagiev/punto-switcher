@@ -14,8 +14,10 @@ struct SettingsView: View {
     let support: SupportPrompt
     let onLunaDemo: () -> Void
     let onPermissionSetup: () -> Void
+    let onCancelSetup: () -> Void
     @StateObject private var codex = CodexConnection()
     private var section: String { settings.selectedSection }
+    let guideProgress: GuideProgress
     @State private var newRule = false
     @State private var showHelp = false
     @State private var showAnalytics = false
@@ -92,14 +94,22 @@ struct SettingsView: View {
         let detail: String
         let button: String
         switch blocker {
-        case .permission(.postEvents):
-            title = "Доступ к отправке клавиш"
-            detail = "Подтвердите запрос macOS, чтобы Punto мог подставлять исправленный текст."
-            button = "Запросить доступ"
-        case .permission:
-            title = "Настройка клавиатуры"
-            detail = "Выдайте Punto доступ в настройках macOS. Punto сам проверит доступ и начнёт работу."
-            button = "Настроить Punto"
+        case .permission(let permission):
+            let waiting = settings.pendingPermission == permission
+            title = waiting ? "Проверяем доступ к клавиатуре" : "Настройка клавиатуры"
+            if permission == .postEvents && !waiting {
+                detail = "Подтвердите запрос macOS, чтобы Punto мог подставлять исправленный текст."
+                button = "Запросить доступ"
+            } else {
+                if permission.usesOverride {
+                    detail = waiting
+                        ? "Когда macOS разрешит доступ, Punto начнёт работу. Если вы отменили запрос, откройте настройки ещё раз."
+                        : "Чтобы исправлять текст при наборе, Punto нужен доступ к клавиатуре. Откроется раздел «\(permission.paneName)»."
+                } else {
+                    detail = "В разделе «\(permission.paneName)» включите Punto Native. Если его нет в списке, нажмите «+» и выберите \(Bundle.main.bundleURL.lastPathComponent)."
+                }
+                button = waiting ? "Открыть настройки ещё раз" : "Настроить Punto"
+            }
         case .originalPuntoRunning:
             title = "Работает Punto Яндекса"
             detail = "Завершите Punto Яндекса, чтобы запустить Punto Native."
@@ -112,7 +122,27 @@ struct SettingsView: View {
         return VStack(alignment: .leading, spacing: 10) {
             Label(title, systemImage: "hand.raised.fill").font(.headline)
             Text(detail).font(.callout).foregroundStyle(.secondary)
-            Button(button, action: onPermissionSetup).buttonStyle(.borderedProminent)
+            if case .permission(let permission) = blocker,
+               permission.usesOverride && (permission != .postEvents || settings.pendingPermission == permission) {
+                if settings.pendingPermission == permission {
+                    ScrollView { OverrideSteps(progress: guideProgress) }
+                        .frame(maxHeight: 290)
+                } else {
+                    Label("«+» → Recently Requested → PuntoNative", systemImage: "plus.circle.fill")
+                        .font(.callout.bold()).foregroundStyle(Color.accentColor)
+                }
+            }
+            HStack {
+                Button(button, action: onPermissionSetup).buttonStyle(.borderedProminent)
+                if case .permission = blocker {
+                    Button("Показать в Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+                    }
+                    if settings.pendingPermission != nil {
+                        Button("Позже", action: onCancelSetup)
+                    }
+                }
+            }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)

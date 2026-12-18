@@ -27,7 +27,7 @@ Punto lives in the menu bar. With **automatic correction** on, it detects and fi
 
 1. [Download the DMG](https://github.com/rshagiev/punto-switcher/releases/latest) and drag **PuntoNative.app** into Applications.
 2. Quit any other keyboard layout switcher.
-3. Open Punto and click **«Настроить Punto»** (Set up Punto). Drag its card into the list that opens in System Settings and enable access. Punto opens any additional permission page it needs.
+3. Click **«Настроить Punto»** (Set up Punto). On macOS 27.3 or later, choose **+ → Recently Requested → PuntoNative**. If it’s missing, use **Choose App…** and select the installed PuntoNative.app. On earlier versions, enable Punto Native in the list that opens. Confirm your choice in macOS. Punto checks access automatically.
 
 The build is currently distributed without Apple notarization. If macOS blocks it, allow it to open in System Settings → Privacy & Security.
 
