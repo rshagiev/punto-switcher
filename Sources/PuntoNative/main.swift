@@ -90,14 +90,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         if case .permission = settings.keyboardBlocker,
            let expiry = UserDefaults.standard.object(forKey: Self.keyboardSetupExpiresKey) as? Date, expiry > Date() {
-            continueKeyboardSetup()
+            continueKeyboardSetup(resume: true)
         } else {
             clearKeyboardSetup()
         }
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        if settings.keyboardBlocker != nil, window?.isVisible == true { engine.start() }
+        guard settings.keyboardBlocker != nil, window?.isVisible == true else { return }
+        if let pending = settings.pendingPermission {
+            if pending.isGranted { continueKeyboardSetup(resume: true) }
+        } else {
+            engine.start()
+        }
     }
 
     private func updateStatus() {
@@ -335,7 +340,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if window == nil {
             let view = SettingsView(settings: settings, activity: settings.activity, engine: engine, updates: updates,
                                     analytics: analytics, support: support, onLunaDemo: { [weak self] in self?.correction.demo() },
-                                    onPermissionSetup: { [weak self] in self?.beginKeyboardSetup() })
+                                    onPermissionSetup: { [weak self] in self?.beginKeyboardSetup() },
+                                    onCancelSetup: { [weak self] in self?.permissionSetup.dismiss() },
+                                    guideProgress: permissionSetup.progress)
             let w = NSWindow(contentRect:NSRect(x:0,y:0,width:900,height:680),styleMask:[.titled,.closable,.miniaturizable,.resizable,.fullSizeContentView],backing:.buffered,defer:false)
             w.title = "Punto Native"; w.titlebarAppearsTransparent = true; w.isReleasedWhenClosed = false; w.delegate = self
             let hosting = NSHostingView(rootView:GeometryReader { geometry in view.frame(width:geometry.size.width,height:geometry.size.height) })
@@ -352,7 +359,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         continueKeyboardSetup()
     }
 
-    private func continueKeyboardSetup() {
+    private func continueKeyboardSetup(resume: Bool = false) {
         settings.message = ""
         engine.start()
         guard case .permission(let permission) = settings.keyboardBlocker else {
@@ -360,13 +367,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             clearKeyboardSetup()
             return
         }
-        if !permissionSetup.show(permission, onGrant: { [weak self] in self?.continueKeyboardSetup() }) {
+        let retry = settings.pendingPermission == permission
+        settings.pendingPermission = permission
+        if !permissionSetup.show(permission, resume: resume, retry: retry, onGrant: { [weak self] in
+            self?.continueKeyboardSetup(resume: resume)
+        }) {
             permissionSetup.dismiss()
-            settings.message = "Не удалось открыть настройки macOS. Откройте «Конфиденциальность и безопасность» и разрешите доступ для Punto Native."
+            settings.message = "Не удалось открыть настройки macOS. Откройте «Конфиденциальность и безопасность» → «\(permission.paneName)» и разрешите доступ для Punto Native."
         }
     }
 
     private func clearKeyboardSetup() {
+        settings.pendingPermission = nil
         UserDefaults.standard.removeObject(forKey: Self.keyboardSetupExpiresKey)
     }
 
