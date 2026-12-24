@@ -382,7 +382,7 @@ final class KeyboardEngine {
             DispatchQueue.main.asyncAfter(deadline: started + delays[attempt]) { [weak self] in
                 guard let self, self.readbackEpoch == epoch,
                       !IsSecureEventInputEnabled(), focus.stillFocused() else { return }
-                if let value = focus.value, readback.confirms(value) {
+                if readback.confirms(read: { focus.text(in:$0) }) {
                     self.conversionDiagnostics.record(.replacement, "editorConfirmed")
                     confirmed()
                 } else if delays.indices.contains(attempt + 1) {
@@ -835,8 +835,8 @@ final class KeyboardEngine {
         let generation = self.generation
         let manualRule = changeCase ? nil : manualLearningRule(before:selection,after:replacement)
         let readback: TextEditReadback?
-        if manualRule != nil, let value = focus.value, let range = focus.range, range.length == selection.utf16.count {
-            readback = TextEditReadback(value: value, start: range.location, before: selection, after: replacement)
+        if manualRule != nil, let range = focus.range, range.length == selection.utf16.count {
+            readback = TextEditReadback(start:range.location, before:selection, after:replacement) { focus.text(in:$0) }
         } else {
             readback = nil
         }
@@ -893,14 +893,16 @@ final class KeyboardEngine {
         if !automatic, let selected = focus.selected, !selected.isEmpty, !focus.terminal { reset(); return false }
         let typedTail = before + suffix
         var readback: TextEditReadback?
-        if !automatic, !focus.terminal, focus.editable, let value = focus.value, let range = focus.range {
-            guard range.length == 0, range.location <= value.utf16.count,
-                  let observation = TextEditReadback(value: value, start: range.location - typedTail.utf16.count,
-                                                     before: typedTail, after: after + suffix) else {
-                reset()
-                return false
+        if !automatic, !focus.terminal, focus.editable, let range = focus.range {
+            guard range.length == 0, range.location >= typedTail.utf16.count else { reset(); return false }
+            let start = range.location - typedTail.utf16.count
+            if let tail = focus.text(in:CFRange(location:start,length:typedTail.utf16.count)) {
+                guard let observation = TextEditReadback(start:start, before:typedTail, after:after+suffix, read:{ _ in tail }) else {
+                    reset()
+                    return false
+                }
+                readback = observation
             }
-            readback = observation
         }
         let source = ownerSource.isEmpty ? Layouts.currentID : ownerSource
         let target = targetSource ?? (source == settings.value.english ? settings.value.russian : settings.value.english)
@@ -917,15 +919,40 @@ final class KeyboardEngine {
             }
             originalCaret = caret
         }
-        if automatic { silentSourceChange = target }
-        guard Layouts.select(target) else {
-            if let originalCaret { _ = focus.setSelection(originalCaret) }
-            diagnose(.replacement, "inputSourceUnavailable", source:target)
-            silentSourceChange = nil; settings.message = "Выбранная раскладка недоступна"; return false
-        }
         guard let operation = beginInputOperation() else {
             if let originalCaret { _ = focus.setSelection(originalCaret) }
             return false
+        }
+        let replacement = after + (keepsBoundary ? "" : suffix)
+        var direct = false
+        let layout = Layouts.enabledSource(target)
+        if originalCaret == nil, layout != nil {
+            let result = focus.replaceTail(typedTail, with:replacement)
+            switch result {
+            case .applied: direct = true
+            case .replay: break
+            case .stale, .uncertain:
+                // An early correction includes the intercepted key. Do not send it twice.
+                let consume = !focus.stillFocused() || (result == .uncertain && appendKey == nil)
+                endInputOperation(operation)
+                reset()
+                diagnose(.replacement, "editorChanged")
+                drainInput()
+                return consume
+            }
+        }
+        if automatic { silentSourceChange = target }
+        let switched = (!target.isEmpty && target == Layouts.currentID) || layout.map { TISSelectInputSource($0) == noErr } == true
+        if !switched {
+            silentSourceChange = nil
+            diagnose(.replacement, "inputSourceUnavailable", source:target)
+            settings.message = "Выбранная раскладка недоступна"
+            if !direct {
+                if let originalCaret { _ = focus.setSelection(originalCaret) }
+                endInputOperation(operation)
+                drainInput()
+                return false
+            }
         }
         fenceCounter &+= 1
         let fence = TextAccess.fenceBase + fenceCounter
@@ -933,8 +960,12 @@ final class KeyboardEngine {
         pendingEdit = (fence, operation, purpose, focus, readback)
         pendingFeedback = (focus.pid,target)
         diagnose(.replacement, purpose.diagnosticReason, word: undoBefore ?? before, source:source)
-        if originalCaret == nil { access.erase(typedTail.count) }
-        access.replay(after + (keepsBoundary ? "" : suffix), layout:target)
+        if direct {
+            diagnose(.replacement, "directReplacement", source:target)
+        } else {
+            if originalCaret == nil { access.erase(typedTail.count) }
+            access.replay(replacement, layout:target)
+        }
         if keepsBoundary { access.key(124) }
         if let appendKey { access.key(appendKey, flags: appendFlags) }
         buffer.reset(); owner = focus; ownerSource = target
@@ -946,7 +977,8 @@ final class KeyboardEngine {
         justConverted = true
         undo = (undoBefore ?? before,after,ending,focus,source,automatic,learningWord)
         sound(automatic ? "auto" : "undo")
-        settings.message = "Готов к работе"
+        if switched { settings.message = "Готов к работе" }
+        else { reset() }
         if !access.postControl(fence) { finishEdit(fence, completed: false) }
         // A fence passes the same tap after every replacement event. Later physical
         // input is queued until then, so fast typing cannot overtake the replacement.

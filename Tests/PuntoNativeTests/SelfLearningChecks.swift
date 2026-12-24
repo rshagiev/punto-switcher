@@ -16,6 +16,8 @@ struct SelfLearningChecks {
         let resources = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
         let checks = SelfLearningChecks(folder: folder, resources: resources)
         do {
+            try checks.testRangeReadback()
+            try checks.testTerminalReplay()
             try checks.testSystemLayouts()
             try checks.testOneAutomaticSwitchPerWord()
             try checks.testEarlyCorrectionKeepsPunctuationInUndo()
@@ -40,6 +42,67 @@ struct SelfLearningChecks {
             FileHandle.standardError.write(Data("\(error)\n".utf8))
             exit(EXIT_FAILURE)
         }
+    }
+
+    func testRangeReadback() throws {
+        var requests: [CFRange] = []
+        let start = 1_000_000
+        let observation = TextEditReadback(start:start,before:"ghbdtn ",after:"привет ") {
+            requests.append($0)
+            return "ghbdtn\u{00a0}"
+        }
+        try check(observation?.confirms(read:{ requests.append($0); return "привет " }) == true)
+        try check(requests.count == 2 && requests.allSatisfy { $0.location == start && $0.length == 7 })
+        try check(TextEditReadback.slice("☕️ ghbdtn", CFRange(location:3,length:6)) == "ghbdtn")
+        try check(TextEditReadback.slice("ab", CFRange(location:2,length:1)) == nil)
+        try check(TextEditReadback.slice("ab", CFRange(location:Int.max,length:1)) == nil)
+        try check(TextEditReadback(start:start,before:"test",after:"тест",read:{ _ in "next" }) == nil)
+    }
+
+    func testTerminalReplay() throws {
+        // An isolated line discipline, with no shell or process attached.
+        var master: Int32 = -1, slave: Int32 = -1
+        guard openpty(&master,&slave,nil,nil,nil) == 0 else { throw CheckFailure(line:#line) }
+        defer { close(master); close(slave) }
+        var config = termios()
+        try check(tcgetattr(slave,&config) == 0)
+        config.c_lflag |= tcflag_t(ICANON)
+        config.c_lflag &= ~tcflag_t(ECHO)
+        config.c_iflag |= tcflag_t(IUTF8)
+        withUnsafeMutableBytes(of:&config.c_cc) { $0[Int(VERASE)] = 127 }
+        try check(tcsetattr(slave,TCSANOW,&config) == 0)
+        try check(fcntl(slave,F_SETFL,O_NONBLOCK) == 0)
+        for id in ["com.apple.Terminal", "com.mitchellh.ghostty", "com.googlecode.iterm2"] {
+            let focus = Focus(pid:getpid(),element:nil,window:nil,appID:id)
+            try check(focus.terminal)
+            for (input,output,source) in [("ghbdtn","привет","com.apple.keylayout.Russian"),("привет","ghbdtn","com.apple.keylayout.ABC")] {
+                try check(focus.replaceTail(input,with:output) == .replay)
+                var bytes = Array(("prefix " + input).utf8)
+                var keys = 0
+                let access = TextAccess { event in
+                    guard event.type == .keyDown else { return }
+                    keys += 1
+                    if event.getIntegerValueField(.keyboardEventKeycode) == 51 {
+                        bytes.append(127)
+                    } else {
+                        var units = [UniChar](repeating:0,count:8), count = 0
+                        event.keyboardGetUnicodeString(maxStringLength:8,actualStringLength:&count,unicodeString:&units)
+                        bytes += String(utf16CodeUnits:units,count:count).utf8
+                    }
+                }
+                access.erase(input.count)
+                access.replay(output,layout:source)
+                try check(keys == input.count + output.count)
+                bytes.append(10)
+                try check(write(master,bytes,bytes.count) == bytes.count)
+                var poller = pollfd(fd:slave, events:Int16(POLLIN),revents:0)
+                try check(poll(&poller,1,1000) == 1)
+                var result = [UInt8](repeating:0,count:128)
+                let size = read(slave,&result,128)
+                try check(size > 0 && String(decoding:result.prefix(size),as:UTF8.self) == "prefix " + output + "\n")
+            }
+        }
+        print("PASS: range-only verification and terminal replay through a UTF-8 PTY")
     }
 
     func testSystemLayouts() throws {

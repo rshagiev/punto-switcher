@@ -13,9 +13,12 @@ final class Layouts {
         return (property(source, kTISPropertyInputSourceID) ?? "", source)
     }
     static var currentID: String { currentSource.id }
+    static func enabledSource(_ id: String) -> TISInputSource? {
+        all.first { property($0,kTISPropertyInputSourceID) == id }
+    }
     static func select(_ id: String) -> Bool {
         if !id.isEmpty && id == currentID { return true }
-        guard let source = all.first(where: { property($0,kTISPropertyInputSourceID) == id }) else { return false }
+        guard let source = enabledSource(id) else { return false }
         return TISSelectInputSource(source) == noErr
     }
     static func translate(_ key: UInt16, flags: CGEventFlags, source: TISInputSource) -> String {
