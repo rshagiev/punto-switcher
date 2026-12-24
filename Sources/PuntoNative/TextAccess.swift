@@ -157,38 +157,39 @@ struct Focus {
     // Web renderers can acknowledge an AX write without updating the page's
     // input model or undo stack. Only use native, writable plain text controls.
     private var nativeTextControl: Bool {
-        guard !terminal, !spotlightSearch, !electron, let element,
-              let role = attribute(kAXRoleAttribute) as? String,
-              role == kAXTextFieldRole || role == kAXTextAreaRole,
-              let window else { return false }
-        var ancestor = element
-        for _ in 0..<12 {
-            var raw: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(ancestor,kAXParentAttribute as CFString,&raw) == .success,
-                  let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return false }
-            ancestor = raw as! AXUIElement
-            if CFEqual(ancestor,window) {
+        guard !terminal, !spotlightSearch, let element, let window, !electron else { return false }
+        // Read role and parent in the same IPC round trip at each level.
+        let attributes = [kAXRoleAttribute, kAXParentAttribute] as CFArray
+        var node = element
+        for depth in 0..<12 {
+            var raw: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(node,attributes,[],&raw) == .success,
+                  let pair = raw as? [AnyObject], pair.count == 2,
+                  let role = pair[0] as? String, role != "AXWebArea",
+                  CFGetTypeID(pair[1]) == AXUIElementGetTypeID() else { return false }
+            if depth == 0 && role != kAXTextFieldRole && role != kAXTextAreaRole { return false }
+            node = pair[1] as! AXUIElement
+            if CFEqual(node,window) {
                 var writable = DarwinBoolean(false)
                 return AXUIElementIsAttributeSettable(element,kAXSelectedTextAttribute as CFString,&writable) == .success && writable.boolValue
             }
-            AXUIElementSetMessagingTimeout(ancestor,0.005)
-            var parentRole: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(ancestor,kAXRoleAttribute as CFString,&parentRole) == .success,
-                  let name = parentRole as? String, name != "AXWebArea" else { return false }
+            AXUIElementSetMessagingTimeout(node,0.005)
         }
         return false
     }
 
     func replaceTail(_ before: String, with after: String) -> Replacement {
-        guard !before.isEmpty, nativeTextControl, let element, let caret = range else { return .replay }
+        guard !before.isEmpty, nativeTextControl, let element else { return .replay }
+        // The first range read can involve laying out the native field. Keep
+        // the longer timeout local to the edit, never to general key handling.
+        AXUIElementSetMessagingTimeout(element,0.025)
+        defer { AXUIElementSetMessagingTimeout(element,0.005) }
+        guard let caret = range else { return .replay }
         guard caret.length == 0, caret.location >= before.utf16.count else { return .stale }
         let span = CFRange(location:caret.location-before.utf16.count,length:before.utf16.count)
         guard let tail = text(in:span,allowFullValue:false) else { return .replay }
         guard TextEditReadback.matches(tail,before), sameField() else { return .stale }
 
-        // A timeout after mutating the selection is harder to recover from.
-        AXUIElementSetMessagingTimeout(element,0.025)
-        defer { AXUIElementSetMessagingTimeout(element,0.005) }
         func selectionIs(_ expected: CFRange) -> Bool {
             guard let actual = range else { return false }
             return actual.location == expected.location && actual.length == expected.length
@@ -198,7 +199,10 @@ struct Focus {
             return selectionIs(caret) || (selectionIs(span) && setSelection(caret) && selectionIs(caret))
         }
         guard selectionIs(caret) else { return .stale }
-        guard setSelection(span), selectionIs(span), TextEditReadback.matches(selected,before), sameField() else {
+        // Setting the selection can time out while AppKit redraws it. The
+        // actual range and selected text decide whether the edit is safe.
+        _ = setSelection(span)
+        guard selectionIs(span), TextEditReadback.matches(selected,before), sameField() else {
             return restore() && TextEditReadback.matches(text(in:span,allowFullValue:false),before) ? .replay : .stale
         }
         let status = AXUIElementSetAttributeValue(element,kAXSelectedTextAttribute as CFString,after as CFString)
