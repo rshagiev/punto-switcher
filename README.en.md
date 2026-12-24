@@ -51,7 +51,7 @@ To use Luna, install [Codex CLI](https://github.com/openai/codex#quickstart), si
 
 **Does Punto run on Intel Macs?** Current builds require Apple Silicon (M1 or newer) and macOS 14 or later.
 
-**Which keyboard layouts does Punto correct?** It converts text between English QWERTY and the standard Russian or Russian PC keyboard layout.
+**Which keyboard layouts does Punto correct?** It converts text between English QWERTY and the standard Russian or Russian PC keyboard layout. Punto detects ABC or U.S. and Russian or Russian PC from the layouts enabled in macOS.
 
 **Does keyboard layout correction work offline?** Both automatic and manual layout correction run on your Mac. The Codex connection is for Luna text editing.
 

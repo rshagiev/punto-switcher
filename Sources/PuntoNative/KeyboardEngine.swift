@@ -68,6 +68,7 @@ final class KeyboardEngine {
     var appLayouts: [String: String] = [:]
     var lastApp = ""
     var workspaceObserver: NSObjectProtocol?
+    var enabledSourcesObserver: NSObjectProtocol?
     var inputSourceObserver: NSObjectProtocol?
     var lastInputSource = ""
     var silentSourceChange: String?
@@ -102,7 +103,17 @@ final class KeyboardEngine {
         lastApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
         lastInputSource = Layouts.currentID
         inputSourceObserver = DistributedNotificationCenter.default().addObserver(forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object:nil, queue:.main) { [weak self] _ in self?.inputSourceChanged() }
+        enabledSourcesObserver = DistributedNotificationCenter.default().addObserver(forName: Notification.Name(kTISNotifyEnabledKeyboardInputSourcesChanged as String), object:nil, queue:.main) { [weak self] _ in
+            guard let self else { return }
+            self.settings.refreshLayouts()
+            self.reset()
+        }
         workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in self?.appChanged() }
+    }
+    deinit {
+        if let enabledSourcesObserver { DistributedNotificationCenter.default().removeObserver(enabledSourcesObserver) }
+        if let inputSourceObserver { DistributedNotificationCenter.default().removeObserver(inputSourceObserver) }
+        if let workspaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver) }
     }
     func start() {
         guard tap == nil else { return }
@@ -659,6 +670,13 @@ final class KeyboardEngine {
             if completed { diagnose(.boundary, "wordTooLong", word: word, boundary: boundary, source: source) }
             return false
         }
+        // extendUndo tracks the same word through the rest of an early conversion.
+        // Re-running the dictionary or a broad user rule can switch it back on
+        // every character. A separator, edit or focus change ends that identity.
+        if let undo, undo.automatic, undo.suffix.isEmpty {
+            if completed { diagnose(.boundary, "justConverted", word:word, boundary:boundary, source:source) }
+            return false
+        }
         let normalized = normalize(word)
         let decision = rules.decision(for:normalized,completed:completed,userRules:settings.value.rules,typedWord:word)
         if completed || decision != .triggerMissing {
@@ -919,7 +937,7 @@ final class KeyboardEngine {
         let ending = suffix + (appendKey.flatMap(WordBoundary.init(key:))?.separator ?? "")
         if appendKey == nil && suffix.isEmpty { buffer.append(after) }
         else if appendKey == 49 || suffix == " " { buffer.append(after); buffer.boundary(ending) }
-        if settings.value.noRepeatCorrection { buffer.cancelAuto() }
+        if settings.value.noRepeatCorrection && !buffer.text.isEmpty { buffer.cancelAuto() }
         justConverted = true
         undo = (undoBefore ?? before,after,ending,focus,source,automatic,learningWord)
         sound(automatic ? "auto" : "undo")

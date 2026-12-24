@@ -25,6 +25,19 @@ struct Preferences: Codable {
     var showLearningPrompt = true
     var english = "com.apple.keylayout.ABC"
     var russian = "com.apple.keylayout.Russian"
+
+    mutating func reconcileLayouts(_ enabled: Set<String>) {
+        // Keep any enabled user choice, including custom and phonetic layouts.
+        if !enabled.contains(english),
+           let id = ["com.apple.keylayout.ABC", "com.apple.keylayout.US"].first(where: { enabled.contains($0) && $0 != russian }) {
+            english = id
+        }
+        if !enabled.contains(russian),
+           let id = ["com.apple.keylayout.Russian", "com.apple.keylayout.RussianWin"].first(where: { enabled.contains($0) && $0 != english }) {
+            russian = id
+        }
+    }
+
     static let unsupportedConversionMessage = "Для конвертации выберите «Русская» или «Русская — ПК»."
     // Keep existing input-source choices for layout switching. Do not apply the
     // standard Russian conversion table to a saved phonetic input source.
@@ -73,6 +86,15 @@ final class Settings: ObservableObject {
             else { value = Self.importOriginal() }
         }
         else { value = Self.importOriginal() }
+        refreshLayouts()
+    }
+
+    func refreshLayouts(_ enabled: Set<String> = Layouts.enabledIDs) {
+        var updated = value
+        updated.reconcileLayouts(enabled)
+        if updated.english != value.english || updated.russian != value.russian {
+            value = updated
+        }
     }
 
     func appMode(for id: String) -> AppMode {

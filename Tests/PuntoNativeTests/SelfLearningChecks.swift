@@ -16,6 +16,8 @@ struct SelfLearningChecks {
         let resources = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
         let checks = SelfLearningChecks(folder: folder, resources: resources)
         do {
+            try checks.testSystemLayouts()
+            try checks.testOneAutomaticSwitchPerWord()
             try checks.testEarlyCorrectionKeepsPunctuationInUndo()
             try checks.testModifierChordFiresOnlyOnFinalRelease()
             try checks.testTapInterruptionDiscardsIncompleteShortcut()
@@ -38,6 +40,62 @@ struct SelfLearningChecks {
             FileHandle.standardError.write(Data("\(error)\n".utf8))
             exit(EXIT_FAILURE)
         }
+    }
+
+    func testSystemLayouts() throws {
+        let us = "com.apple.keylayout.US", pc = "com.apple.keylayout.RussianWin"
+        let defaults = Preferences()
+        var p = defaults
+        p.reconcileLayouts([us, pc])
+        try check(p.english == us && p.russian == pc)
+        p.reconcileLayouts([us, pc, defaults.english, defaults.russian])
+        try check(p.english == us && p.russian == pc)
+        p.english = "custom"
+        p.reconcileLayouts(["custom", defaults.english, defaults.russian])
+        try check(p.english == "custom" && p.russian == defaults.russian)
+        p.reconcileLayouts([])
+        try check(p.english == "custom" && p.russian == defaults.russian)
+        p.russian = "com.apple.keylayout.Russian-Phonetic"
+        p.reconcileLayouts([us, pc, p.russian])
+        try check(p.english == us && !p.canConvertLayout)
+
+        let dir = folder.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        let file = dir.appendingPathComponent("settings.json")
+        var saved = defaults
+        saved.automatic = true
+        saved.english = "missing"
+        try JSONEncoder().encode(saved).write(to: file)
+        let settings = Settings(folder: dir)
+        try check(settings.value.automatic)
+        settings.refreshLayouts([us, pc])
+        settings.flush()
+        let stored = try JSONDecoder().decode(Preferences.self, from: Data(contentsOf: file))
+        try check(stored.english == us && stored.russian == pc && stored.automatic)
+    }
+
+    func testOneAutomaticSwitchPerWord() throws {
+        let engine = try makeEngine(learning: false, showPrompt: false)
+        let focus = Focus(pid: getpid(), element: nil, window: nil, appID: "test.fixture")
+        engine.settings.value.english = "com.apple.keylayout.US"
+        engine.settings.value.russian = "com.apple.keylayout.RussianWin"
+        let en = engine.settings.value.english
+        engine.ownerSource = en
+        try check(engine.shouldAutomaticallyConvert("cdth", completed: false))
+        let prefix = engine.convert("cdth")
+        try check(prefix == "свер")
+        engine.ownerSource = engine.settings.value.russian
+        engine.undo = ("cdth", prefix, "", focus, en, true, nil)
+        for letter in "хщедрою" { engine.extendUndo(with: String(letter)) }
+        try check(engine.undo?.after == "сверхщедрою")
+        try check(engine.undo?.before == "cdth[otlhj.")
+        try check(!engine.shouldAutomaticallyConvert("сверхщедрою", completed: true))
+        engine.settings.value.rules = [UserRule(text:"^.{3,}$", mode:.regex, switches:true)]
+        try check(!engine.shouldAutomaticallyConvert("сверхщедрою", completed:false))
+        engine.undo!.suffix = " "
+        engine.extendUndo(with:"р")
+        try check(engine.shouldAutomaticallyConvert("рудд", completed:false))
+        print("PASS: early correction survives continuation and boundary, next word can switch")
     }
 
     private let word = "ghbdtn"

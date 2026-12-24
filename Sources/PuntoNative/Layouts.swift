@@ -7,8 +7,10 @@ final class Layouts {
         return Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
     }
     static var all: [TISInputSource] { (TISCreateInputSourceList([kTISPropertyInputSourceType!: kTISTypeKeyboardLayout!] as CFDictionary, false).takeRetainedValue() as NSArray).compactMap { $0 as! TISInputSource? } }
+    static var enabledIDs: Set<String> { Set(all.compactMap { property($0, kTISPropertyInputSourceID) }) }
     static var currentID: String { property(TISCopyCurrentKeyboardInputSource().takeRetainedValue(), kTISPropertyInputSourceID) ?? "" }
     static func select(_ id: String) -> Bool {
+        if !id.isEmpty && id == currentID { return true }
         guard let source = all.first(where: { property($0,kTISPropertyInputSourceID) == id }) else { return false }
         return TISSelectInputSource(source) == noErr
     }
