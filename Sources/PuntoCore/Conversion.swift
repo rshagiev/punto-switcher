@@ -5,11 +5,21 @@ public enum LayoutConversion {
     public static let english = "§qwertyuiop[]asdfghjkl;'\\`zxcvbnm,./±@#$%^&*QWERTYUIOP{}ASDFGHJKL:\"|~ZXCVBNM<>?"
     public static let russian = ">йцукенгшщзхъфывапролджэё]ячсмитьбю/<\"№%:,.;ЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЁ[ЯЧСМИТЬБЮ?"
     public static let russianPC = "ёйцукенгшщзхъфывапролджэ\\]ячсмитьбю.Ё\"№;%:?*ЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭ/[ЯЧСМИТЬБЮ,"
+    private static func mapping(_ from: String, _ to: String) -> [Character: Character] {
+        Dictionary(zip(from, to), uniquingKeysWith: { first, _ in first })
+    }
+    private static let toMac = mapping(english, russian)
+    private static let fromMac = mapping(russian, english)
+    private static let toPC = mapping(english, russianPC)
+    private static let fromPC = mapping(russianPC, english)
+    private static let macToPC = mapping(russian, russianPC)
+
+    public static func normalizeRussian(_ text: String) -> String {
+        String(text.map { macToPC[$0] ?? $0 })
+    }
+
     public static func convert(_ text: String, toRussian: Bool, pc: Bool = false) -> String {
-        let ru = pc ? russianPC : russian
-        let from = Array(toRussian ? english : ru), to = Array(toRussian ? ru : english)
-        var map: [Character: Character] = [:]
-        for (a,b) in zip(from,to) where map[a] == nil { map[a] = b }
+        let map = toRussian ? (pc ? toPC : toMac) : (pc ? fromPC : fromMac)
         return String(text.map { map[$0] ?? $0 })
     }
     public static func selection(_ text: String, pc: Bool = false) -> String {
@@ -34,20 +44,46 @@ public enum LayoutConversion {
 /// Resolves only trailing comma/period ambiguity; internal physical keys stay intact.
 public enum TrailingPunctuation {
     public struct Endings {
-        private let words: Set<String>
+        // extract-endings.py writes sorted, LF-terminated UTF-8. Keep one
+        // read-only file and line offsets instead of 139k individual strings.
+        private let data: Data
+        private let offsets: [UInt32]
 
         public init(resources: URL) {
             let url = resources.appendingPathComponent("endings.dat.txt")
-            let data = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-            words = Set(data.split(separator: "\n").map(String.init))
+            let bytes = (try? Data(contentsOf: url, options: .mappedIfSafe)) ?? Data()
+            var lines: [UInt32] = [0]
+            lines.reserveCapacity(bytes.count / 20 + 1)
+            bytes.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
+                for i in buffer.indices where buffer[i] == 10 { lines.append(UInt32(i + 1)) }
+            }
+            if lines.last != UInt32(bytes.count) { lines.append(UInt32(bytes.count)) }
+            data = bytes
+            offsets = lines
         }
 
         public func contains(_ converted: String) -> Bool {
-            // With a missing resource preserve the original physical mapping.
-            words.isEmpty || words.contains(converted.lowercased().replacingOccurrences(of: "ё", with: "е"))
+            guard !data.isEmpty else { return true }
+            var word = converted.lowercased().precomposedStringWithCanonicalMapping
+            if word.contains("ё") { word = word.replacingOccurrences(of: "ё", with: "е") }
+            guard !word.isEmpty else { return false }
+            return word.withUTF8 { key in
+                data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                    var low = 0, high = offsets.count - 1
+                    while low < high {
+                        let mid = (low + high) / 2
+                        let start = Int(offsets[mid]), end = Int(offsets[mid + 1])
+                        let length = end - start - (bytes[end - 1] == 10 ? 1 : 0)
+                        let order = memcmp(bytes.baseAddress! + start, key.baseAddress!, min(length, key.count))
+                        if order == 0 && length == key.count { return true }
+                        if order < 0 || (order == 0 && length < key.count) { low = mid + 1 }
+                        else { high = mid }
+                    }
+                    return false
+                }
+            }
         }
     }
-
 
     public static func split(_ text: String) -> (word: String, suffix: String) {
         let suffix = text.reversed().prefix { $0 == "," || $0 == "." }
@@ -96,15 +132,37 @@ public struct UserRule: Codable, Identifiable, Equatable {
     public init(text: String, mode: Mode = .exact, caseSensitive: Bool = false, switches: Bool = false) {
         self.text = text; self.mode = mode; self.caseSensitive = caseSensitive; self.switches = switches
     }
-    public var valid: Bool { !text.isEmpty && (mode != .regex || (try? NSRegularExpression(pattern: text)) != nil) }
+    // Cache only rule patterns, never text being typed. Bound the cache even
+    // while the user is editing a pattern in Settings.
+    private final class Pattern {
+        let expression: NSRegularExpression?
+        init(_ text: String, caseSensitive: Bool) {
+            expression = try? NSRegularExpression(pattern:text, options:caseSensitive ? [] : .caseInsensitive)
+        }
+    }
+    private static let patterns: NSCache<NSString, Pattern> = {
+        let cache = NSCache<NSString, Pattern>()
+        cache.countLimit = 128
+        return cache
+    }()
+    private var expression: NSRegularExpression? {
+        let key = ((caseSensitive ? "s" : "i") + text) as NSString
+        if let cached = Self.patterns.object(forKey:key) { return cached.expression }
+        let pattern = Pattern(text, caseSensitive:caseSensitive)
+        Self.patterns.setObject(pattern, forKey:key)
+        return pattern.expression
+    }
+    public var valid: Bool { !text.isEmpty && (mode != .regex || expression != nil) }
     public func matches(_ value: String) -> Bool {
-        guard enabled, valid else { return false }
-        let a = caseSensitive ? value : value.lowercased(), b = caseSensitive ? text : text.lowercased()
+        guard enabled, !text.isEmpty else { return false }
         switch mode {
-        case .exact: return a == b
-        case .prefix: return a.hasPrefix(b)
-        case .contains: return a.contains(b)
-        case .regex: return value.range(of: text, options: caseSensitive ? [.regularExpression] : [.regularExpression, .caseInsensitive]) != nil
+        case .regex:
+            return expression?.firstMatch(in:value, range:NSRange(location:0, length:value.utf16.count)) != nil
+        case .exact, .prefix, .contains:
+            let a = caseSensitive ? value : value.lowercased(), b = caseSensitive ? text : text.lowercased()
+            if mode == .exact { return a == b }
+            if mode == .prefix { return a.hasPrefix(b) }
+            return a.contains(b)
         }
     }
 }
@@ -142,20 +200,80 @@ public final class AutoRules {
         public var converts: Bool { self == .userRuleAllows || self == .dictionaryAllows }
     }
 
-    private var rules: [OriginalRule] = []
+    public let count: Int
     private var triggers: Set<String> = []
-    private var sensitive: [String: [(Int,Int)]] = [:]
-    private var insensitive: [String: [(Int,Int)]] = [:]
+    // Each state represents a rule prefix. Keep the first applicable rank
+    // for each scope, since the dictionary order also resolves allow vs block.
+    private struct RuleIndex {
+        private struct Edge: Hashable {
+            let parent: Int32
+            let symbol: Int32
+        }
+        private struct State {
+            var anywhere = Int32.max
+            var prefix = Int32.max
+            var exact = Int32.max
+        }
+        private var symbols: [Character: Int32] = [:]
+        private var edges: [Edge: Int32] = [:]
+        private var states = [State()]
+
+        mutating func add(_ text: String, flags: Int, rank: Int32) {
+            if flags & 4 != 0 && flags & 128 != 0 && flags & 16 == 0 { return }
+            var node: Int32 = 0
+            for character in text {
+                let symbol = symbols[character] ?? Int32(symbols.count)
+                if symbols[character] == nil { symbols[character] = symbol }
+                let edge = Edge(parent: node, symbol: symbol)
+                if let next = edges[edge] {
+                    node = next
+                } else {
+                    node = Int32(states.count)
+                    edges[edge] = node
+                    states.append(State())
+                }
+            }
+            let i = Int(node)
+            if flags & 4 != 0 { states[i].exact = min(states[i].exact, rank) }
+            else if flags & 2 != 0 { states[i].prefix = min(states[i].prefix, rank) }
+            else { states[i].anywhere = min(states[i].anywhere, rank) }
+        }
+
+        func firstMatch(_ text: String) -> Int32 {
+            guard !edges.isEmpty else { return .max }
+            let ids = text.map { symbols[$0] ?? -1 }
+            var best = Int32.max
+            for start in ids.indices {
+                var node: Int32 = 0
+                for end in start..<ids.count {
+                    guard let next = edges[Edge(parent:node, symbol:ids[end])] else { break }
+                    node = next
+                    let state = states[Int(node)]
+                    best = min(best, state.anywhere)
+                    if start == 0 {
+                        best = min(best, state.prefix)
+                        if end == ids.count - 1 { best = min(best, state.exact) }
+                    }
+                }
+            }
+            return best
+        }
+    }
+
+    private var sensitive = RuleIndex()
+    private var insensitive = RuleIndex()
+    private let blocked: [Bool]
     public init(dictionary: String = "", triggers: String = "") {
         let parsed = dictionary.components(separatedBy: .newlines).compactMap(OriginalRule.init)
-        rules = parsed.filter { $0.flags & 32 != 0 } + parsed.filter { $0.flags & 16 != 0 } + parsed.filter { $0.flags & 48 == 0 }
+        let rules = parsed.filter { $0.flags & 32 != 0 } + parsed.filter { $0.flags & 16 != 0 } + parsed.filter { $0.flags & 48 == 0 }
+        count = rules.count
+        blocked = rules.map { $0.flags & 16 != 0 }
         for (rank,rule) in rules.enumerated() {
-            if rule.flags & 8 != 0 { sensitive[rule.text,default:[]].append((rank,rule.flags)) }
-            else { insensitive[rule.folded,default:[]].append((rank,rule.flags)) }
+            if rule.flags & 8 != 0 { sensitive.add(rule.text, flags:rule.flags, rank:Int32(rank)) }
+            else { insensitive.add(rule.folded, flags:rule.flags, rank:Int32(rank)) }
         }
         self.triggers = Set(triggers.components(separatedBy: .newlines).filter { !$0.isEmpty }.map { $0.lowercased() })
     }
-    public var count: Int { rules.count }
     public func shouldConvert(_ word: String, completed: Bool, userRules: [UserRule]) -> Bool {
         decision(for: word, completed: completed, userRules: userRules).converts
     }
@@ -175,7 +293,7 @@ public final class AutoRules {
             // Before accepting a trigger the original checks whether the typed prefix
             // could still grow into an active literal user rule. Contains rules are
             // evaluated on completion; they must not suppress a trigger mid-word.
-            for rule in userRules where rule.enabled && rule.valid && rule.mode != .regex {
+            for rule in userRules where rule.enabled && rule.mode != .regex && rule.valid {
                 let a = rule.caseSensitive ? rule.text : rule.text.lowercased()
                 let b = rule.caseSensitive ? word : word.lowercased()
                 let typedPrefix = rule.caseSensitive ? typed : typed.lowercased()
@@ -185,26 +303,9 @@ public final class AutoRules {
             // ordinary dictionary to agree before switching during typing.
         }
         // Select the earliest matching rule, preserving the original's A / E / ordinary ordering.
-        var best = Int.max, decision = Decision.dictionaryMiss
-        func scan(_ text: String, index: [String: [(Int,Int)]]) {
-            let chars = Array(text)
-            for start in chars.indices {
-                var token = ""
-                for end in start..<chars.count {
-                    token.append(chars[end])
-                    guard let candidates = index[token] else { continue }
-                    for (rank,flags) in candidates where rank < best {
-                        if flags & 4 != 0 && (start != 0 || end != chars.count-1) { continue }
-                        if flags & 4 == 0 && flags & 2 != 0 && start != 0 { continue }
-                        if flags & 4 != 0 && flags & 128 != 0 && flags & 16 == 0 { continue }
-                        best = rank; decision = flags & 16 == 0 ? .dictionaryAllows : .dictionaryBlocks
-                    }
-                }
-            }
-        }
-        scan(word.lowercased(),index:insensitive)
-        scan(word,index:sensitive)
-        return decision
+        let rank = min(insensitive.firstMatch(word.lowercased()), sensitive.firstMatch(word))
+        guard rank != .max else { return .dictionaryMiss }
+        return blocked[Int(rank)] ? .dictionaryBlocks : .dictionaryAllows
     }
 }
 
