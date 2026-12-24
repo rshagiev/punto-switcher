@@ -8,7 +8,11 @@ final class Layouts {
     }
     static var all: [TISInputSource] { (TISCreateInputSourceList([kTISPropertyInputSourceType!: kTISTypeKeyboardLayout!] as CFDictionary, false).takeRetainedValue() as NSArray).compactMap { $0 as! TISInputSource? } }
     static var enabledIDs: Set<String> { Set(all.compactMap { property($0, kTISPropertyInputSourceID) }) }
-    static var currentID: String { property(TISCopyCurrentKeyboardInputSource().takeRetainedValue(), kTISPropertyInputSourceID) ?? "" }
+    static var currentSource: (id: String, source: TISInputSource) {
+        let source = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
+        return (property(source, kTISPropertyInputSourceID) ?? "", source)
+    }
+    static var currentID: String { currentSource.id }
     static func select(_ id: String) -> Bool {
         if !id.isEmpty && id == currentID { return true }
         guard let source = all.first(where: { property($0,kTISPropertyInputSourceID) == id }) else { return false }

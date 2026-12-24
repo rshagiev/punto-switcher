@@ -512,8 +512,12 @@ final class KeyboardEngine {
             }
             return nil
         }
+        // Use the same app profile and PID for this event. Edits still recheck
+        // the focused field immediately before replacing text.
+        let application = NSWorkspace.shared.frontmostApplication
+        let mode = settings.appMode(for: application?.bundleIdentifier ?? "")
         let boundary = WordBoundary(key: key)
-        if excluded(manual:true) {
+        if !mode.manualEnabled {
             if type == .keyDown, let boundary { diagnose(.boundary, "appPaused", boundary: boundary.rawValue) }
             reset(); chord.reset(); return event
         }
@@ -532,8 +536,9 @@ final class KeyboardEngine {
             if !buffer.text.isEmpty { diagnose(.buffer, "modifiedKeyReset", word: buffer.text) }
             reset(); return event
         }
-        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-        let source = Layouts.currentID
+        let pid = application?.processIdentifier ?? 0
+        let layout = Layouts.currentSource
+        let source = layout.id
         if ownerPID != pid || (!ownerSource.isEmpty && ownerSource != source) {
             if !buffer.text.isEmpty { diagnose(.buffer, "inputContextChanged", word: buffer.text, source: source) }
             reset()
@@ -545,6 +550,10 @@ final class KeyboardEngine {
             if settings.value.cancelKeys.contains(key) { buffer.cancelAuto(); ownerPID = pid; ownerSource = source }
             return event
         }
+        guard source == settings.value.english || source == settings.value.russian else {
+            if let boundary { diagnose(.boundary, "unsupportedInputSource", boundary: boundary.rawValue, source: source) }
+            reset(); return event
+        }
         if buffer.text.isEmpty {
             owner = Focus.current(); ownerPID = pid; ownerSource = source
             if owner?.secure == true {
@@ -552,14 +561,11 @@ final class KeyboardEngine {
                 reset(); return event
             }
         }
-        guard source == settings.value.english || source == settings.value.russian else {
-            if let boundary { diagnose(.boundary, "unsupportedInputSource", boundary: boundary.rawValue, source: source) }
-            reset(); return event
-        }
+        let automaticEnabled = settings.value.canConvertLayout && mode.automaticEnabled(global:settings.value.automatic)
         if let boundary {
             if boundary == .space { settings.activity.typed(1) }
             let word = buffer.text
-            if convertAtBoundary(word, key: key, flags: event.flags, boundary: boundary, source: source) {
+            if convertAtBoundary(word, key: key, flags: event.flags, boundary: boundary, source: source, automaticEnabled: automaticEnabled) {
                 suppressedKeys.insert(key)
                 return nil
             }
@@ -574,7 +580,7 @@ final class KeyboardEngine {
         }
         // CGEvent's Unicode payload can be empty or left in the previous layout.
         // The original obtains text from keycode + modifiers + the active TIS layout.
-        let text = Layouts.text(key, flags: event.flags)
+        let text = Layouts.translate(key, flags: event.flags, source: layout.source)
         guard !text.isEmpty, !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { reset(); return event }
         extendUndo(with: text)
         justConverted = false
@@ -629,7 +635,7 @@ final class KeyboardEngine {
         }
     }
 
-    private func convertAtBoundary(_ word: String, key: UInt16, flags: CGEventFlags, boundary: WordBoundary, source: String) -> Bool {
+    private func convertAtBoundary(_ word: String, key: UInt16, flags: CGEventFlags, boundary: WordBoundary, source: String, automaticEnabled: Bool) -> Bool {
         guard !word.isEmpty else { return false }
         let reason: String?
         if justConverted { reason = "justConverted" }
@@ -725,8 +731,7 @@ final class KeyboardEngine {
     }
     func normalize(_ word: String, source: String? = nil) -> String {
         guard (source ?? ownerSource) == settings.value.russian, settings.value.russian == "com.apple.keylayout.Russian" else { return word }
-        let pairs = Dictionary(uniqueKeysWithValues: zip(Array(LayoutConversion.russian),Array(LayoutConversion.russianPC)))
-        return String(word.map { pairs[$0] ?? $0 })
+        return LayoutConversion.normalizeRussian(word)
     }
     func convert(_ word: String) -> String { LayoutConversion.convert(word,toRussian:ownerSource == settings.value.english,pc:settings.value.russian.contains("Win")) }
     var currentMode: AppMode {

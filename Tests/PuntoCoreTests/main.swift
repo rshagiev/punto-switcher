@@ -9,6 +9,21 @@ final class CoreTests {
             XCTAssertEqual(LayoutConversion.convert(output,toRussian:false),input)
         }
     }
+    func testBundledEndings() {
+        let root = URL(fileURLWithPath:"Resources")
+        let index = TrailingPunctuation.Endings(resources:root)
+        let words = try! String(contentsOf:root.appendingPathComponent("endings.dat.txt"),encoding:.utf8)
+            .split(separator:"\n")
+        XCTAssertFalse(words.isEmpty)
+        // The generator and the mapped index must agree on byte ordering.
+        XCTAssertTrue(zip(words, words.dropFirst()).allSatisfy { $0.utf8.lexicographicallyPrecedes($1.utf8) })
+        XCTAssertTrue(words.allSatisfy { index.contains(String($0)) })
+        XCTAssertTrue(index.contains("ПОМОЩЬЮ"))
+        XCTAssertFalse(index.contains(""))
+        XCTAssertFalse(index.contains("яяяяя"))
+        XCTAssertFalse(index.contains("абажурн"))
+        XCTAssertTrue(TrailingPunctuation.Endings(resources:root.appendingPathComponent("missing")).contains("word"))
+    }
     func testTrailingPunctuation() {
         for (input, word, suffix) in [
             ("ghbdtn,", "ghbdtn", ","), ("ghbdtn.", "ghbdtn", "."),
@@ -166,6 +181,14 @@ final class CoreTests {
         XCTAssertTrue(UserRule(text:"oo",mode:.contains).matches("foobar"))
         XCTAssertTrue(UserRule(text:"^foo[0-9]+$",mode:.regex).matches("foo12"))
         XCTAssertFalse(UserRule(text:"[",mode:.regex).valid)
+        var pattern = UserRule(text:"^привет🙂$",mode:.regex)
+        XCTAssertTrue(pattern.matches("ПРИВЕТ🙂"))
+        pattern.caseSensitive = true
+        XCTAssertFalse(pattern.matches("ПРИВЕТ🙂"))
+        pattern.text = "["
+        XCTAssertFalse(pattern.matches("привет🙂"))
+        pattern.text = "^x$"
+        XCTAssertTrue(pattern.matches("x"))
     }
     func testUserRulesDuringPartialTyping() {
         let rules = AutoRules(dictionary:"_P ghbdtn",triggers:"ghbdtn")
@@ -200,6 +223,7 @@ func XCTAssertEqual<T: Equatable>(_ a: T, _ b: T, file: StaticString = #filePath
 func XCTAssertNil<T>(_ value: T?, file: StaticString = #filePath, line: UInt = #line) { precondition(value == nil, "Expected nil at \(file):\(line)"); checks += 1 }
 let tests = CoreTests()
 tests.testRussianKeyboardAndPunctuation()
+tests.testBundledEndings()
 tests.testTrailingPunctuation()
 tests.testPunctuationUserRulePriority()
 tests.testEarlyCorrectionPunctuationUndo()
