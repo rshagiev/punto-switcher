@@ -8,22 +8,35 @@ struct TextEditReadback {
     let after: String
 
     init?(value: String, start: Int, before: String, after: String) {
-        guard before != after, Self.matches(before, in: value, at: start) else { return nil }
+        self.init(start:start, before:before, after:after) { Self.slice(value, $0) }
+    }
+
+    init?(start: Int, before: String, after: String, read: (CFRange) -> String?) {
+        guard start >= 0, before != after,
+              Self.matches(read(CFRange(location:start, length:before.utf16.count)), before) else { return nil }
         self.start = start
         self.before = before
         self.after = after
     }
 
-    func confirms(_ value: String) -> Bool {
-        Self.matches(after, in: value, at: start) && !Self.matches(before, in: value, at: start)
+    func confirms(_ value: String) -> Bool { confirms { Self.slice(value, $0) } }
+
+    func confirms(read: (CFRange) -> String?) -> Bool {
+        guard Self.matches(read(CFRange(location:start,length:after.utf16.count)), after) else { return false }
+        // Only a prefix ambiguity requires a second read.
+        if after.utf16.count == before.utf16.count { return !Self.matches(after, before) }
+        return !Self.matches(read(CFRange(location:start,length:before.utf16.count)), before)
     }
 
-    private static func matches(_ text: String, in value: String, at start: Int) -> Bool {
-        let value = value as NSString
-        let length = text.utf16.count
-        guard start >= 0, start <= value.length, length <= value.length - start else { return false }
-        return value.substring(with: NSRange(location: start, length: length))
-            .replacingOccurrences(of: "\u{00a0}", with: " ") == text.replacingOccurrences(of: "\u{00a0}", with: " ")
+    static func slice(_ value: String, _ range: CFRange) -> String? {
+        let text = value as NSString
+        guard range.location >= 0, range.length >= 0, range.location <= text.length,
+              range.length <= text.length - range.location else { return nil }
+        return text.substring(with:NSRange(location:range.location,length:range.length))
+    }
+
+    static func matches(_ value: String?, _ expected: String) -> Bool {
+        value?.replacingOccurrences(of:"\u{00a0}",with:" ") == expected.replacingOccurrences(of:"\u{00a0}",with:" ")
     }
 }
 
@@ -93,23 +106,119 @@ struct Focus {
         guard let element, let value = AXValueCreate(.cfRange, &selection) else { return false }
         return AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, value) == .success
     }
+    func text(in span: CFRange, allowFullValue: Bool = true) -> String? {
+        guard let element, span.location >= 0, span.length >= 0 else { return nil }
+        var span = span
+        guard let parameter = AXValueCreate(.cfRange, &span) else { return nil }
+        var raw: CFTypeRef?
+        let status = AXUIElementCopyParameterizedAttributeValue(element,
+            kAXStringForRangeParameterizedAttribute as CFString, parameter, &raw)
+        if status == .success { return raw as? String }
+        // Keep compatibility with editors that expose AXValue only. Never
+        // amplify a timed-out request into a read of the entire document.
+        guard allowFullValue, status != .cannotComplete, let value else { return nil }
+        return TextEditReadback.slice(value, span)
+    }
+
     func selectTypedTail(_ text: String, preserving suffix: String = "") -> CFRange? {
-        guard let value, let caret = range, caret.length == 0, !text.isEmpty else { return nil }
-        let query = value as NSString
+        guard let caret = range, caret.length == 0, !text.isEmpty else { return nil }
         let length = text.utf16.count
         let selectedLength = length - suffix.utf16.count
-        guard suffix.isEmpty || text.hasSuffix(suffix), selectedLength > 0,
-              caret.location >= length, caret.location <= query.length else { return nil }
+        guard suffix.isEmpty || text.hasSuffix(suffix), selectedLength > 0, caret.location >= length else { return nil }
         let start = caret.location - length
-        let tail = query.substring(with: NSRange(location: start, length: length))
-        guard tail.replacingOccurrences(of:"\u{00a0}",with:" ") == text.replacingOccurrences(of:"\u{00a0}",with:" "),
-              setSelection(CFRange(location: start, length: selectedLength)) else { return nil }
+        guard TextEditReadback.matches(self.text(in:CFRange(location:start,length:length)),text),
+              setSelection(CFRange(location:start,length:selectedLength)) else { return nil }
         guard let selection = range, selection.location == start, selection.length == selectedLength else {
             _ = setSelection(caret)
             return nil
         }
         return caret
     }
+    enum Replacement {
+        case replay, applied, stale, uncertain
+    }
+
+    private func sameField() -> Bool {
+        guard !IsSecureEventInputEnabled(), let element,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+        let root = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(root,0.025)
+        var current: CFTypeRef?
+        return AXUIElementCopyAttributeValue(root,kAXFocusedUIElementAttribute as CFString,&current) == .success
+            && current.map { CFEqual(element,$0) } == true && !secure
+    }
+
+    var electron: Bool {
+        guard let app = NSRunningApplication(processIdentifier:pid)?.bundleURL else { return false }
+        let framework = app.appendingPathComponent("Contents/Frameworks/Electron Framework.framework")
+        return FileManager.default.fileExists(atPath:framework.path)
+    }
+
+    // Web renderers can acknowledge an AX write without updating the page's
+    // input model or undo stack. Only use native, writable plain text controls.
+    private var nativeTextControl: Bool {
+        guard !terminal, !spotlightSearch, !electron, let element,
+              let role = attribute(kAXRoleAttribute) as? String,
+              role == kAXTextFieldRole || role == kAXTextAreaRole,
+              let window else { return false }
+        var ancestor = element
+        for _ in 0..<12 {
+            var raw: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(ancestor,kAXParentAttribute as CFString,&raw) == .success,
+                  let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return false }
+            ancestor = raw as! AXUIElement
+            if CFEqual(ancestor,window) {
+                var writable = DarwinBoolean(false)
+                return AXUIElementIsAttributeSettable(element,kAXSelectedTextAttribute as CFString,&writable) == .success && writable.boolValue
+            }
+            AXUIElementSetMessagingTimeout(ancestor,0.005)
+            var parentRole: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(ancestor,kAXRoleAttribute as CFString,&parentRole) == .success,
+                  let name = parentRole as? String, name != "AXWebArea" else { return false }
+        }
+        return false
+    }
+
+    func replaceTail(_ before: String, with after: String) -> Replacement {
+        guard !before.isEmpty, nativeTextControl, let element, let caret = range else { return .replay }
+        guard caret.length == 0, caret.location >= before.utf16.count else { return .stale }
+        let span = CFRange(location:caret.location-before.utf16.count,length:before.utf16.count)
+        guard let tail = text(in:span,allowFullValue:false) else { return .replay }
+        guard TextEditReadback.matches(tail,before), sameField() else { return .stale }
+
+        // A timeout after mutating the selection is harder to recover from.
+        AXUIElementSetMessagingTimeout(element,0.025)
+        defer { AXUIElementSetMessagingTimeout(element,0.005) }
+        func selectionIs(_ expected: CFRange) -> Bool {
+            guard let actual = range else { return false }
+            return actual.location == expected.location && actual.length == expected.length
+        }
+        func restore() -> Bool {
+            guard sameField() else { return false }
+            return selectionIs(caret) || (selectionIs(span) && setSelection(caret) && selectionIs(caret))
+        }
+        guard selectionIs(caret) else { return .stale }
+        guard setSelection(span), selectionIs(span), TextEditReadback.matches(selected,before), sameField() else {
+            return restore() && TextEditReadback.matches(text(in:span,allowFullValue:false),before) ? .replay : .stale
+        }
+        let status = AXUIElementSetAttributeValue(element,kAXSelectedTextAttribute as CFString,after as CFString)
+        // The editor can commit a write even when its reply times out. Never
+        // erase again after an ambiguous result, or move another field's caret.
+        guard sameField() else { return .uncertain }
+        let written = CFRange(location:span.location,length:after.utf16.count)
+        if TextEditReadback.matches(text(in:written,allowFullValue:false),after) {
+            let end = CFRange(location:written.location+written.length,length:0)
+            if selectionIs(end) { return .applied }
+            guard selectionIs(written), setSelection(end), selectionIs(end) else { return .uncertain }
+            return .applied
+        }
+        guard status != .cannotComplete,
+              TextEditReadback.matches(text(in:span,allowFullValue:false),before),
+              restore(), TextEditReadback.matches(text(in:span,allowFullValue:false),before),
+              sameField() else { return .uncertain }
+        return .replay
+    }
+
     var editable: Bool {
         let role = attribute(kAXRoleAttribute) as? String
         return role == kAXTextFieldRole || role == kAXTextAreaRole || role == kAXComboBoxRole
@@ -199,7 +308,8 @@ final class TextAccess {
     func key(_ code: UInt16, flags: CGEventFlags = []) {
         for down in [true,false] {
             let e = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down)
-            e?.flags = flags; e?.setIntegerValueField(.eventSourceUserData, value: Self.marker); e?.post(tap: .cgSessionEventTap)
+            e?.flags = flags; e?.setIntegerValueField(.eventSourceUserData, value: Self.marker)
+            if let e { postEvent(e) }
         }
     }
     /// Replay individual physical keys in the selected layout. Chromium, WebKit and
@@ -212,7 +322,7 @@ final class TextAccess {
                 let units = Array(stroke.text.utf16)
                 event?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
                 event?.setIntegerValueField(.eventSourceUserData, value: Self.marker)
-                event?.post(tap: .cgSessionEventTap)
+                if let event { postEvent(event) }
             }
         }
     }
