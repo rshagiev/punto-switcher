@@ -4,7 +4,9 @@
 
 <h1 align="center">Punto Native</h1>
 
-<p align="center">Бесплатная альтернатива Punto Switcher для Mac. Исправляет русский и английский текст, набранный в другой раскладке.</p>
+<p align="center"><strong>Не та раскладка? Продолжайте печатать.</strong></p>
+
+<p align="center">Бесплатная нативная альтернатива Punto Switcher для Mac. Исправляет русский и английский текст автоматически или по одному сочетанию клавиш.</p>
 
 <p align="center">
   <a href="https://github.com/rshagiev/punto-switcher/releases/latest"><strong>Скачать для Mac</strong></a> ·
