@@ -4,7 +4,9 @@
 
 <h1 align="center">Punto Native</h1>
 
-<p align="center">A free keyboard layout switcher for Mac and an alternative to Punto Switcher. Fix Russian and English text typed in the wrong layout.</p>
+<p align="center"><strong>Wrong keyboard layout? Keep typing.</strong></p>
+
+<p align="center">A free, native alternative to Punto Switcher for Mac. Correct English and Russian text automatically or with one shortcut.</p>
 
 <p align="center">
   <a href="https://github.com/rshagiev/punto-switcher/releases/latest"><strong>Download for Mac</strong></a> ·
