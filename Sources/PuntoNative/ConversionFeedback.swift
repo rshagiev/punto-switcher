@@ -12,10 +12,12 @@ final class ConversionFeedback {
     private let label = NSTextField(labelWithString:"")
     private var dismissal: DispatchWorkItem?
     private(set) var count = 0
+    private(set) var presentationCount = 0
     private(set) var anchorKind = "none"
-    var diagnostics: [String:Any] { ["visible":panel.isVisible,"count":count,"anchor":anchorKind,"label":label.stringValue,"x":panel.frame.minX,"y":panel.frame.minY,"canBecomeKey":panel.canBecomeKey,"ignoresMouseEvents":panel.ignoresMouseEvents] }
+    var diagnostics: [String:Any] { ["visible":panel.isVisible,"count":count,"presentationCount":presentationCount,"anchor":anchorKind,"label":label.stringValue,"x":panel.frame.minX,"y":panel.frame.minY,"canBecomeKey":panel.canBecomeKey,"ignoresMouseEvents":panel.ignoresMouseEvents] }
     init() {
         panel = FeedbackPanel(contentRect:NSRect(x:0,y:0,width:34,height:26),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+        panel.animationBehavior = .none
         panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = false
         panel.ignoresMouseEvents = true; panel.hidesOnDeactivate = false; panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary,.ignoresCycle,.transient]
@@ -27,19 +29,23 @@ final class ConversionFeedback {
         label.frame = NSRect(x:2,y:5,width:30,height:17)
         view.addSubview(label); view.setAccessibilityHidden(true); panel.contentView = view
     }
-    func hide() { dismissal?.cancel(); dismissal = nil; panel.orderOut(nil) }
+    func hide() { dismissal?.cancel(); dismissal = nil; if panel.isVisible { panel.orderOut(nil) } }
     func show(_ text:String, pid:pid_t) {
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid, !IsSecureEventInputEnabled(), let focus = Focus.current(), !focus.secure else { hide(); return }
-        hide(); label.stringValue = text
+        dismissal?.cancel(); dismissal = nil; label.stringValue = text
         let rect = Self.caret(focus)
         anchorKind = rect == nil ? "mouse" : "caret"
         let anchor = rect.map { NSPoint(x:$0.minX,y:$0.minY) } ?? NSEvent.mouseLocation
-        guard let screen = NSScreen.screens.first(where:{$0.frame.contains(anchor)}) ?? NSScreen.main else { return }
+        guard let screen = NSScreen.screens.first(where:{$0.frame.contains(anchor)}) ?? NSScreen.main else { hide(); return }
         let bounds = screen.visibleFrame.insetBy(dx:6,dy:6)
         var y = anchor.y - 34
         if y < bounds.minY { y = (rect?.maxY ?? anchor.y) + 8 }
         panel.setFrameOrigin(NSPoint(x:min(max(anchor.x + (rect == nil ? 12 : 0),bounds.minX),bounds.maxX-34),y:min(max(y,bounds.minY),bounds.maxY-26)))
-        count += 1; panel.orderFrontRegardless()
+        count += 1
+        if !panel.isVisible {
+            presentationCount += 1
+            panel.orderFrontRegardless()
+        }
         let task = DispatchWorkItem { [weak self] in self?.panel.orderOut(nil) }; dismissal = task
         DispatchQueue.main.asyncAfter(deadline:.now()+0.5,execute:task)
     }
