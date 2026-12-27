@@ -312,7 +312,11 @@ public final class AutoRules {
 public struct Shortcut: Codable, Equatable {
     public var key: UInt16?
     public var modifiers: UInt64
-    public init(key: UInt16? = nil, modifiers: UInt64 = 0) { self.key = key; self.modifiers = modifiers }
+    /// Absent for the original single key/chord representation.
+    public var taps: Int?
+    public init(key: UInt16? = nil, modifiers: UInt64 = 0, taps: Int? = nil) {
+        self.key = key; self.modifiers = modifiers; self.taps = taps
+    }
     public var enabled: Bool { key != nil || modifiers != 0 }
     public static let command: UInt64 = 1 << 20, option: UInt64 = 1 << 19, shift: UInt64 = 1 << 17, control: UInt64 = 1 << 18
     public static let mask = command | option | shift | control

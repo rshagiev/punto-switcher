@@ -133,6 +133,40 @@ final class CoreTests {
         var c = ChordTracker(); _ = c.changed(Shortcut.command|Shortcut.option|Shortcut.shift); c.keyPressed()
         XCTAssertNil(c.changed(0))
     }
+    func testPhysicalTapSequences() {
+        let modifiers = PhysicalModifier.allCases
+        var stream = KeyTapSequence()
+        for modifier in modifiers {
+            let single = modifier.stroke
+            var double = single; double.taps = 2
+            stream.press(single,at:0)
+            XCTAssertEqual(stream.release(key:modifier.rawValue,at:50_000_000),single)
+            stream.press(single,at:100_000_000)
+            XCTAssertEqual(stream.release(key:modifier.rawValue,at:150_000_000),double)
+            XCTAssertNil(stream.release(key:modifier.rawValue,at:160_000_000))
+            XCTAssertTrue(single.conflicts(with:double))
+            XCTAssertTrue(single.conflicts(with:Shortcut(modifiers:modifier.flag)))
+            for other in modifiers where other != modifier { XCTAssertFalse(single.conflicts(with:other.stroke)) }
+            XCTAssertEqual(try! JSONDecoder().decode(Shortcut.self,from:JSONEncoder().encode(double)),double)
+        }
+        let left = PhysicalModifier.leftShift.stroke, right = PhysicalModifier.rightShift.stroke
+        stream.press(left,at:0); XCTAssertEqual(stream.release(key:56,at:50_000_000),left)
+        stream.press(right,at:100_000_000); XCTAssertEqual(stream.release(key:60,at:150_000_000),right)
+        stream.press(right,at:1_000_000_000); XCTAssertEqual(stream.release(key:60,at:1_050_000_000),right)
+        stream.press(right,at:1_100_000_000); stream.reset(); XCTAssertNil(stream.release(key:60,at:1_150_000_000))
+        stream.press(left,at:0); XCTAssertNil(stream.release(key:56,at:600_000_000))
+        let key = Shortcut(key:47,modifiers:Shortcut.command)
+        stream.press(key,at:0); XCTAssertEqual(stream.release(key:47,at:50_000_000),key)
+        stream.press(key,at:100_000_000); XCTAssertEqual(stream.release(key:47,at:150_000_000),Shortcut(key:47,modifiers:Shortcut.command,taps:2))
+        XCTAssertTrue(key.conflicts(with:Shortcut(key:47,modifiers:Shortcut.command,taps:2)))
+        let old = try! JSONDecoder().decode(Shortcut.self,from:Data(#"{"key":47,"modifiers":1048576}"#.utf8))
+        XCTAssertEqual(old,key)
+        if case .pressed(let stroke) = PhysicalModifier.transition(key:56,rawFlags:Shortcut.shift|2) { XCTAssertEqual(stroke,left) } else { preconditionFailure() }
+        if case .pressed(let stroke) = PhysicalModifier.transition(key:60,rawFlags:Shortcut.shift|4) { XCTAssertEqual(stroke,right) } else { preconditionFailure() }
+        if case .interrupted = PhysicalModifier.transition(key:60,rawFlags:Shortcut.shift|6) {} else { preconditionFailure() }
+        if case .interrupted = PhysicalModifier.transition(key:56,rawFlags:Shortcut.shift|Shortcut.command|2) {} else { preconditionFailure() }
+        print("PASS: physical modifier identities, generic taps, timing, conflicts, legacy encoding")
+    }
     func testCommandPeriodRecording() {
         // Left and right Command have different device bits, but the same mask.
         for command in [Shortcut.command | 0x08, Shortcut.command | 0x10] {
@@ -231,6 +265,7 @@ tests.testSelectionKeepsWhitespaceAndEmoji()
 tests.testCaseToggle()
 tests.testChordAfterOrdinaryTyping()
 tests.testChordDoesNotFireAfterModifiedKey()
+tests.testPhysicalTapSequences()
 tests.testCommandPeriodRecording()
 tests.testRecordingUsesHeldModifiersAndResets()
 tests.testBackspaceResumesWordAfterSingleSpace()

@@ -22,6 +22,15 @@ final class KeyboardEngine {
     var tapSource: CFRunLoopSource?
     var buffer = TypingBuffer()
     var chord = ChordTracker()
+    private var modifierTaps = KeyTapSequence()
+    private var keyTaps = KeyTapSequence()
+    private var modifierFocus: (() -> Bool)?
+    private var keyFocus: (() -> Bool)?
+    private let captureTapFocus: () -> (() -> Bool)?
+    private var captureTaps = KeyTapSequence()
+    private var captureOrdinaryChord = false
+    private var captureTimer: DispatchWorkItem?
+    private var captureCandidate: Shortcut?
     var owner: Focus?
     var ownerPID: pid_t = 0
     var ownerSource = ""
@@ -97,6 +106,10 @@ final class KeyboardEngine {
     init(settings: Settings, resources: URL? = Bundle.main.resourceURL,
          currentModifierFlags: @escaping () -> CGEventFlags = { CGEventSource.flagsState(.combinedSessionState) },
          access: TextAccess = TextAccess(), replayWait: DispatchTimeInterval = .milliseconds(250),
+         captureTapFocus: @escaping () -> (() -> Bool)? = {
+             guard let focus = Focus.current(), !focus.secure else { return nil }
+             return { focus.stillFocused() }
+         },
          captureReplayDestination: @escaping () -> (() -> Bool) = {
              let focus = Focus.current()
              return { focus?.stillFocused() == true }
@@ -106,6 +119,7 @@ final class KeyboardEngine {
         self.access = access
         self.replayWait = replayWait
         self.captureReplayDestination = captureReplayDestination
+        self.captureTapFocus = captureTapFocus
         let root = resources ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("Resources")
         endings = .init(resources: root)
         rules = AutoRules(dictionary: (try? String(contentsOf: root.appendingPathComponent("ps.dat.txt"), encoding: .utf8)) ?? "", triggers: (try? String(contentsOf: root.appendingPathComponent("triggers.dat.txt"), encoding: .utf8)) ?? "")
@@ -202,7 +216,11 @@ final class KeyboardEngine {
         tap = nil; tapSource = nil; resetAfterTapGap(); settings.running = false
         releaseDeferredInput()
     }
+    private func resetTaps() {
+        modifierTaps.reset(); keyTaps.reset(); modifierFocus = nil; keyFocus = nil
+    }
     func reset() {
+        resetTaps()
         nextLayout = nil
         directSwitchTime = 0
         generation &+= 1
@@ -216,7 +234,7 @@ final class KeyboardEngine {
     private func resetKeyboardState() {
         reset()
         chord.reset()
-        shortcutRecorder.reset()
+        resetShortcutCapture()
     }
     private func resyncModifiers() {
         resetKeyboardState()
@@ -244,7 +262,7 @@ final class KeyboardEngine {
             clearPendingReplay()
             discardDeferredInput()
         }
-        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier != Bundle.main.bundleIdentifier { settings.recording = nil; shortcutRecorder.reset() }
+        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier != Bundle.main.bundleIdentifier { cancelShortcutRecording() }
         if settings.value.rememberLayout, !excluded(manual:true) {
             if let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier {
                 lastApp = app
@@ -258,6 +276,7 @@ final class KeyboardEngine {
         let id = Layouts.currentID
         guard id != lastInputSource else { return }
         lastInputSource = id
+        resetTaps()
         guard !excluded(manual:true) else { silentSourceChange = nil; return }
         if settings.value.rememberLayout, let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier { appLayouts[app] = id }
         let silent = silentSourceChange == id
@@ -528,6 +547,7 @@ final class KeyboardEngine {
     private func handleInput(_ type: CGEventType, _ event: CGEvent, replayed: Bool, ignoreModifierGesture: Bool) -> CGEvent? {
         if [.keyDown,.leftMouseDown,.rightMouseDown,.otherMouseDown,.scrollWheel].contains(type) { onUserInteraction?() }
         var ignoreModifierGesture = ignoreModifierGesture
+        if replayed || busy || pendingReplay != nil || !deferredEvents.isEmpty { resetTaps() }
         if !replayed, type == .flagsChanged, waitingForModifierRelease || IsSecureEventInputEnabled() {
             ignoreModifierGesture = true
             waitingForModifierRelease = event.flags.rawValue & Shortcut.mask != 0
@@ -549,9 +569,27 @@ final class KeyboardEngine {
         }
         if [.leftMouseDown,.rightMouseDown,.otherMouseDown,.scrollWheel].contains(type) {
             if !buffer.text.isEmpty { diagnose(.buffer, "pointerReset", word: buffer.text) }
+            if settings.recording != nil { cancelShortcutRecording() }
             reset(); chord.reset(); return event
         }
-        if type == .keyUp { return handleKeyUp(event) }
+        if type == .keyUp {
+            let key = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+            if !replayed, !IsSecureEventInputEnabled() {
+                if settings.recording != nil, let candidate = captureTaps.release(key:key,at:event.timestamp) {
+                    receiveCapture(candidate)
+                } else if settings.recording == nil, (keyTaps.heldKey != nil || keyTaps.pending != nil || modifierTaps.heldKey != nil || modifierTaps.pending != nil), !excluded(manual:true) {
+                    modifierTaps.reset(); modifierFocus = nil
+                    if let candidate = keyTaps.release(key:key,at:event.timestamp) {
+                        if candidate.isDoubleTap {
+                            let focusMatches = keyFocus?() == true
+                            keyFocus = nil
+                            if focusMatches, let index = settings.value.shortcuts.firstIndex(of:candidate) { command(index) }
+                        } else { keyFocus = captureTapFocus() }
+                    } else { keyFocus = nil }
+                }
+            } else { resetTaps(); resetShortcutCapture() }
+            return handleKeyUp(event)
+        }
         let secure = IsSecureEventInputEnabled()
         if ignoreModifierGesture || secure {
             if secure { conversionDiagnostics.record(.keyboard, "secureInput") }
@@ -560,13 +598,21 @@ final class KeyboardEngine {
         let key = UInt16(event.getIntegerValueField(.keyboardEventKeycode)), flags = event.flags.rawValue & Shortcut.mask
         if type == .keyDown, event.getIntegerValueField(.keyboardEventAutorepeat) == 0 { suppressedKeys.remove(key) }
         if settings.recording != nil {
+            if replayed { resetShortcutCapture(); return event }
+            resetTaps()
             if type == .flagsChanged {
-                if let shortcut = shortcutRecorder.changed(flags) { saveShortcut(shortcut) }
-                // Keep the session's modifier state in sync while recording.
+                captureModifier(key:key,rawFlags:event.flags.rawValue,at:event.timestamp)
                 return event
             } else if type == .keyDown {
-                if key == 53 { settings.recording = nil; shortcutRecorder.reset() }
-                else { saveShortcut(shortcutRecorder.keyPressed(key,flags:flags)); suppressedKeys.insert(key) }
+                if event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return nil }
+                if key == 53 { cancelShortcutRecording(); suppressedKeys.insert(key); return nil }
+                captureTimer?.cancel(); captureTimer = nil
+                let candidate = shortcutRecorder.keyPressed(key,flags:flags)
+                if captureTaps.heldKey != nil { captureTaps.reset() }
+                captureOrdinaryChord = flags != 0
+                captureTaps.press(candidate,at:event.timestamp)
+                settings.recordingPreview = shortcutLabel(candidate) + " …"
+                suppressedKeys.insert(key)
             }
             return nil
         }
@@ -580,17 +626,36 @@ final class KeyboardEngine {
             reset(); chord.reset(); return event
         }
         if type == .flagsChanged {
-            if let combo = chord.changed(flags), let index = settings.value.shortcuts.firstIndex(where: { $0.key == nil && $0.modifiers == combo && $0.enabled }) { command(index) }
+            // Releasing/re-pressing a chord's own modifier is allowed between taps.
+            // Any different modifier interrupts an ordinary-key pair.
+            if let stroke = keyTaps.heldStroke ?? keyTaps.pending,
+               !chordModifierBelongs(to:stroke,key:key,flags:flags) {
+                keyTaps.reset(); keyFocus = nil
+            }
+            let combo = chord.changed(flags)
+            if !replayed, settings.value.shortcuts.contains(where: { $0.physicalModifier != nil }) {
+                handleModifierTap(key:key,rawFlags:event.flags.rawValue,at:event.timestamp)
+            }
+            if let combo, let index = settings.value.shortcuts.firstIndex(where: { $0.key == nil && $0.modifiers == combo && $0.enabled }) {
+                // Do not run a legacy aggregate shortcut over an explicit physical binding.
+                if !settings.value.shortcuts.contains(where: { $0.physicalModifier?.flag == combo }) { command(index) }
+            }
             return event
         }
         guard type == .keyDown else { return event }
+        modifierTaps.reset(); modifierFocus = nil
         chord.keyPressed()
-        if let index = settings.value.shortcuts.firstIndex(where: { $0.key == key && $0.modifiers == flags && $0.enabled }) {
+        if let index = settings.value.shortcuts.firstIndex(where: { $0.key == key && $0.modifiers == flags && $0.physicalModifier == nil && $0.enabled && (!replayed || !$0.isDoubleTap) }) {
             commitLayout()
             suppressedKeys.insert(key)
-            if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 { command(index) }
+            if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                let binding = settings.value.shortcuts[index]
+                if binding.isDoubleTap { keyTaps.press(binding,at:event.timestamp) }
+                else { keyTaps.reset(); keyFocus = nil; command(index) }
+            }
             return nil
         }
+        keyTaps.reset(); keyFocus = nil
         guard flags & (Shortcut.command | Shortcut.control) == 0 else {
             if !buffer.text.isEmpty { diagnose(.buffer, "modifiedKeyReset", word: buffer.text) }
             reset(); return event
@@ -830,10 +895,81 @@ final class KeyboardEngine {
     func excluded(manual: Bool) -> Bool {
         manual ? !currentMode.manualEnabled : !automaticEnabled
     }
-    func saveShortcut(_ shortcut: Shortcut) {
-        defer { settings.recording = nil; shortcutRecorder.reset(); chord.reset() }
+    func beginShortcutRecording(_ index: Int) {
+        resetShortcutCapture(); resetTaps(); chord.reset()
+        settings.recording = index
+    }
+    func cancelShortcutRecording() {
+        settings.recording = nil
+        resetShortcutCapture()
+    }
+    private func resetShortcutCapture() {
+        captureTimer?.cancel(); captureTimer = nil; captureCandidate = nil
+        captureTaps.reset(); shortcutRecorder.reset(); captureOrdinaryChord = false
+        if settings.recordingPreview != nil { settings.recordingPreview = nil }
+    }
+    private func receiveCapture(_ shortcut: Shortcut) {
         guard let index = settings.recording else { return }
-        if settings.value.shortcuts.enumerated().contains(where: { $0.offset != index && $0.element == shortcut }) { settings.message = "Это сочетание уже назначено другой команде"; return }
+        captureTimer?.cancel(); captureTimer = nil
+        if shortcut.isDoubleTap { saveShortcut(shortcut); return }
+        captureCandidate = shortcut
+        settings.recordingPreview = shortcutLabel(shortcut) + " …"
+        let timer = DispatchWorkItem { [weak self] in
+            guard let self, self.settings.recording == index, self.captureCandidate == shortcut else { return }
+            self.saveShortcut(shortcut)
+        }
+        captureTimer = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + .nanoseconds(Int(KeyTapSequence.gap)),execute:timer)
+    }
+    private func chordModifierBelongs(to stroke: Shortcut, key: UInt16, flags: UInt64) -> Bool {
+        guard let physical = PhysicalModifier(rawValue:key) else { return false }
+        return stroke.modifiers & physical.flag != 0 && flags & ~stroke.modifiers == 0
+    }
+    private func captureModifier(key: UInt16, rawFlags: UInt64, at timestamp: UInt64) {
+        let flags = rawFlags & Shortcut.mask
+        // A modifier released after a normal key is part of that chord, not a second tap.
+        if captureOrdinaryChord || (captureCandidate?.key != nil && captureCandidate?.physicalModifier == nil) {
+            if let stroke = captureTaps.heldStroke ?? captureTaps.pending ?? captureCandidate,
+               chordModifierBelongs(to:stroke,key:key,flags:flags) {
+                if flags == 0 { captureOrdinaryChord = false; shortcutRecorder.reset() }
+                return
+            }
+            resetShortcutCapture()
+        }
+        let legacy = shortcutRecorder.changed(flags)
+        if let legacy, legacy.modifiers.nonzeroBitCount > 1 { saveShortcut(legacy); return }
+        switch PhysicalModifier.transition(key:key,rawFlags:rawFlags) {
+        case .pressed(let stroke):
+            captureTimer?.cancel(); captureTimer = nil
+            captureTaps.press(stroke,at:timestamp)
+            settings.recordingPreview = shortcutLabel(stroke) + " …"
+        case .released(let stroke):
+            if let key = stroke.key, let candidate = captureTaps.release(key:key,at:timestamp) { receiveCapture(candidate) }
+        case .interrupted:
+            captureTimer?.cancel(); captureTimer = nil; captureTaps.reset(); captureCandidate = nil
+        }
+    }
+    private func handleModifierTap(key: UInt16, rawFlags: UInt64, at timestamp: UInt64) {
+        switch PhysicalModifier.transition(key:key,rawFlags:rawFlags) {
+        case .pressed(let stroke):
+            if settings.value.shortcuts.contains(where: { $0.physicalModifier != nil && $0.baseStroke == stroke }) {
+                modifierTaps.press(stroke,at:timestamp)
+            } else { modifierTaps.reset(); modifierFocus = nil }
+        case .released(let stroke):
+            guard let key = stroke.key, let candidate = modifierTaps.release(key:key,at:timestamp) else { modifierFocus = nil; return }
+            if let index = settings.value.shortcuts.firstIndex(of:candidate) {
+                let allowed = !candidate.isDoubleTap || modifierFocus?() == true
+                modifierFocus = nil
+                if allowed { modifierTaps.reset(); chord.reset(); command(index) }
+            } else if !candidate.isDoubleTap { modifierFocus = captureTapFocus() }
+            else { modifierFocus = nil }
+        case .interrupted: modifierTaps.reset(); modifierFocus = nil
+        }
+    }
+    func saveShortcut(_ shortcut: Shortcut) {
+        defer { cancelShortcutRecording(); chord.reset(); resetTaps() }
+        guard let index = settings.recording else { return }
+        if settings.value.shortcuts.enumerated().contains(where: { $0.offset != index && $0.element.conflicts(with:shortcut) }) { settings.message = "Это сочетание уже назначено другой команде"; return }
         settings.value.shortcuts[index] = shortcut
     }
     func command(_ index: Int) {

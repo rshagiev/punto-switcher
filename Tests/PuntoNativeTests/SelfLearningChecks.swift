@@ -22,6 +22,7 @@ struct SelfLearningChecks {
             try checks.testOneAutomaticSwitchPerWord()
             try checks.testEarlyCorrectionKeepsPunctuationInUndo()
             try checks.testModifierChordFiresOnlyOnFinalRelease()
+            try checks.testShortcutTapRecordingAndExecution()
             try checks.testTapInterruptionDiscardsIncompleteShortcut()
             try checks.testObsoleteReplayDoesNotCompleteNewReplay()
             try checks.testReplayKeepsQueueOrderWhenBusyAgain()
@@ -206,6 +207,98 @@ struct SelfLearningChecks {
         try check(!engine.settings.value.automatic)
         _ = engine.handle(release.type, release)
         try check(!engine.settings.value.automatic)
+    }
+
+    func testShortcutTapRecordingAndExecution() throws {
+        let dir = folder.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false)
+        let settings = Settings(folder:dir)
+        settings.value = Preferences()
+        settings.value.automatic = true
+        var sameFocus = true
+        let engine = KeyboardEngine(settings:settings,resources:resources,currentModifierFlags:{ [] },captureTapFocus:{ { sameFocus } })
+        defer { engine.stop() }
+        let appID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        settings.setAppMode(.manual,for:appID)
+        var timestamp: UInt64 = 10_000_000
+        func event(_ key: UInt16,_ down: Bool,_ flags: UInt64,_ modifier: Bool) throws -> CGEvent {
+            guard let event = CGEvent(keyboardEventSource:nil,virtualKey:key,keyDown:down) else { throw CheckFailure(line:#line) }
+            event.type = modifier ? .flagsChanged : (down ? .keyDown : .keyUp)
+            event.flags = CGEventFlags(rawValue:flags); timestamp += 40_000_000; event.timestamp=timestamp
+            return event
+        }
+        func modifier(_ key:UInt16,_ flag:UInt64,_ device:UInt64) throws {
+            for down in [true,false] { let e=try event(key,down,down ? flag|device : 0,true); try check(engine.handle(.flagsChanged,e) === e) }
+        }
+        func regular(_ key:UInt16,_ flags:UInt64) throws {
+            for down in [true,false] { let e=try event(key,down,flags,false); try check(engine.handle(e.type,e) == nil) }
+        }
+        engine.beginShortcutRecording(0)
+        try modifier(56,Shortcut.shift,2)
+        try check(settings.recording == 0 && settings.recordingPreview?.contains("Левый") == true)
+        try modifier(56,Shortcut.shift,2)
+        let leftDouble=Shortcut(key:56,modifiers:Shortcut.shift,taps:2)
+        try check(settings.recording == nil && settings.value.shortcuts[0] == leftDouble)
+        try modifier(56,Shortcut.shift,2); try check(settings.value.automatic)
+        try modifier(56,Shortcut.shift,2); try check(!settings.value.automatic)
+        try modifier(60,Shortcut.shift,4); try modifier(60,Shortcut.shift,4); try check(!settings.value.automatic)
+        try modifier(56,Shortcut.shift,2); sameFocus=false; try modifier(56,Shortcut.shift,2); try check(!settings.value.automatic); sameFocus=true
+        engine.beginShortcutRecording(0)
+        try modifier(60,Shortcut.shift,4)
+        try check(settings.recordingPreview?.contains("Правый") == true)
+        RunLoop.main.run(until:Date().addingTimeInterval(0.8))
+        try check(settings.value.shortcuts[0] == Shortcut(key:60,modifiers:Shortcut.shift,taps:1))
+        try modifier(56,Shortcut.shift,2); try check(!settings.value.automatic)
+        try modifier(60,Shortcut.shift,4); try check(settings.value.automatic)
+        engine.beginShortcutRecording(0)
+        try modifier(61,Shortcut.option,0x40); try modifier(61,Shortcut.option,0x40)
+        try check(settings.value.shortcuts[0] == Shortcut(key:61,modifiers:Shortcut.option,taps:2))
+        try modifier(61,Shortcut.option,0x40); try check(settings.value.automatic)
+        try modifier(61,Shortcut.option,0x40); try check(!settings.value.automatic)
+        engine.beginShortcutRecording(0)
+        try regular(96,0); try regular(96,0)
+        try check(settings.value.shortcuts[0] == Shortcut(key:96,taps:2))
+        try regular(96,0); try check(!settings.value.automatic)
+        try modifier(56,Shortcut.shift,2)
+        try regular(96,0); try check(!settings.value.automatic)
+        try regular(96,0); try check(settings.value.automatic)
+        engine.beginShortcutRecording(0)
+        try regular(47,Shortcut.command); try regular(47,Shortcut.command)
+        try check(settings.value.shortcuts[0] == Shortcut(key:47,modifiers:Shortcut.command,taps:2))
+        try regular(47,Shortcut.command); try check(settings.value.automatic)
+        try regular(47,Shortcut.command); try check(!settings.value.automatic)
+        settings.flush()
+        try check(Settings(folder:dir).value.shortcuts[0] == settings.value.shortcuts[0])
+        engine.beginShortcutRecording(1)
+        try regular(47,Shortcut.command); try regular(47,Shortcut.command)
+        try check(settings.value.shortcuts[1] != settings.value.shortcuts[0] && settings.recording == nil)
+        engine.beginShortcutRecording(0)
+        try modifier(56,Shortcut.shift,2)
+        engine.cancelShortcutRecording()
+        RunLoop.main.run(until:Date().addingTimeInterval(0.8))
+        try check(settings.value.shortcuts[0] == Shortcut(key:47,modifiers:Shortcut.command,taps:2))
+        // Changing focus, Secure Input and event-tap recovery invalidate a partial gesture.
+        settings.value.shortcuts[0] = leftDouble
+        try modifier(56,Shortcut.shift,2)
+        guard let gap = CGEvent(source:nil) else { throw CheckFailure(line:#line) }
+        _ = engine.handle(.tapDisabledByTimeout,gap)
+        try modifier(56,Shortcut.shift,2); try check(!settings.value.automatic)
+        engine.reset()
+        try modifier(56,Shortcut.shift,2); secureInputEnabled=true
+        try modifier(56,Shortcut.shift,2); secureInputEnabled=false
+        try check(!settings.value.automatic)
+        let rightDouble=Shortcut(key:60,modifiers:Shortcut.shift,taps:2)
+        settings.value.shortcuts[0] = leftDouble
+        settings.value.shortcuts[1] = rightDouble
+        engine.reset()
+        try modifier(60,Shortcut.shift,4); try modifier(56,Shortcut.shift,2)
+        try check(!engine.busy && !settings.value.automatic)
+        try modifier(60,Shortcut.shift,4); try check(!engine.busy)
+        try modifier(60,Shortcut.shift,4); try check(engine.busy && !settings.value.automatic)
+        engine.stop() // cancel the scheduled correction without touching any field
+        try modifier(56,Shortcut.shift,2); try modifier(56,Shortcut.shift,2)
+        try check(settings.value.automatic && !engine.busy)
+        print("PASS: one recorder, left/right modifier taps, other keys and chords, single delay, double execution, persistence, conflicts, recovery")
     }
 
     func testTapInterruptionDiscardsIncompleteShortcut() throws {

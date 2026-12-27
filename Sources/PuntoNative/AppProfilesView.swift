@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 import PuntoCore
 
 struct AppProfilesView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var settings: Settings
     let engine: KeyboardEngine
     @State private var targeted = false
@@ -54,7 +55,7 @@ struct AppProfilesView: View {
                         }
                     }
                     .frame(maxWidth:.infinity)
-                    .background(Color(nsColor:.controlBackgroundColor),in:RoundedRectangle(cornerRadius:12))
+                    .background((colorScheme == .dark ? Color(white:0.165) : Color.white),in:RoundedRectangle(cornerRadius:12))
                     .overlay(RoundedRectangle(cornerRadius:12).strokeBorder(targeted ? Color.accentColor : Color.primary.opacity(0.08),lineWidth:targeted ? 2 : 1))
                     .contentShape(Rectangle())
                     .onDrop(of:[UTType.fileURL.identifier],isTargeted:$targeted,perform:receiveDrop)
