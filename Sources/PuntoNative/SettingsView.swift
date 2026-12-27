@@ -15,6 +15,7 @@ struct SettingsView: View {
     let onLunaDemo: () -> Void
     let onPermissionSetup: () -> Void
     let onCancelSetup: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
     @StateObject private var codex = CodexConnection()
     private var section: String { settings.selectedSection }
     let guideProgress: GuideProgress
@@ -25,6 +26,14 @@ struct SettingsView: View {
     @State private var editing: UserRule?
     @State private var login = SMAppService.mainApp.status == .enabled
     private let panes = [("Сегодня","chart.bar.xaxis"),("Основные","keyboard"),("Шорткаты","command"),("Правила","text.badge.checkmark"),("Профили","app.badge"),("Звуки","speaker.wave.2"),("Luna","sparkles"),("О программе","info.circle")]
+    private var dark: Bool { colorScheme == .dark }
+    // Opaque neutral surfaces prevent the wallpaper from tinting grouped settings.
+    private var detailSurface: Color { dark ? Color(white: 0.125) : Color(white: 0.96) }
+    private var sidebarSurface: Color { dark ? Color(white: 0.165) : Color(white: 0.92) }
+    private var cardSurface: Color { dark ? Color(white: 0.165) : .white }
+    private var keySurface: Color { dark ? Color(white: 0.23) : Color(white: 0.95) }
+    private var border: Color { Color.primary.opacity(dark ? 0.12 : 0.09) }
+
     var body: some View {
         NavigationSplitView {
             VStack(alignment:.leading,spacing:20) {
@@ -32,7 +41,7 @@ struct SettingsView: View {
                     Image(systemName:"character.cursor.ibeam").font(.system(size:25,weight:.medium)).foregroundStyle(.white).frame(width:44,height:44).background(.blue.gradient,in:RoundedRectangle(cornerRadius:12))
                     VStack(alignment:.leading,spacing:3) { Text("Punto Native").font(.headline); Text("Раскладка под рукой").font(.caption).foregroundStyle(.secondary) }
                 }.padding(.horizontal,14).padding(.top,22)
-                List(selection:$settings.selectedSection) { ForEach(panes,id:\.0) { name,icon in Label(name,systemImage:icon).tag(name).padding(.vertical,4) } }.listStyle(.sidebar)
+                List(selection:$settings.selectedSection) { ForEach(panes,id:\.0) { name,icon in Label(name,systemImage:icon).tag(name).padding(.vertical,4) } }.listStyle(.sidebar).scrollContentBackground(.hidden)
                 HStack {
                     Label(keyboardStatus, systemImage: settings.running ? "checkmark.circle.fill" : "lock.fill")
                         .font(.caption)
@@ -42,10 +51,21 @@ struct SettingsView: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 10)
-            }.navigationSplitViewColumnWidth(min:205,ideal:220,max:250)
+            }.background(sidebarSurface).navigationSplitViewColumnWidth(min:205,ideal:220,max:250)
         } detail: {
             VStack(alignment:.leading,spacing:0) {
-                VStack(alignment:.leading,spacing:5) { Text(section).font(.system(size:26,weight:.bold)); Text(subtitle).foregroundStyle(.secondary).font(.callout) }.padding(26)
+                VStack(alignment:.leading,spacing:5) {
+                    HStack(spacing:9) {
+                        if let icon = panes.first(where: { $0.0 == section })?.1 {
+                            Image(systemName:icon)
+                                .font(.system(size:24,weight:.semibold))
+                                .foregroundStyle(.primary)
+                                .accessibilityHidden(true)
+                        }
+                        Text(section).font(.system(size:26,weight:.bold))
+                    }
+                    Text(subtitle).foregroundStyle(.secondary).font(.callout)
+                }.padding(26)
                 if let blocker = settings.keyboardBlocker {
                     keyboardSetupCard(blocker).padding(.horizontal,26).padding(.bottom,12)
                 }
@@ -54,7 +74,7 @@ struct SettingsView: View {
                 }
                 content
                 if !settings.message.isEmpty && settings.message != "Готов к работе" { Text(settings.message).font(.caption).foregroundStyle(.secondary).padding(.horizontal,26).padding(.bottom,14) }
-            }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading).background(Color(nsColor:.windowBackgroundColor))
+            }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading).background(section == "Сегодня" ? Color(nsColor:.windowBackgroundColor) : detailSurface)
         }.frame(minWidth:810,minHeight:600)
         .onAppear { offerAnalytics() }
         .onChange(of: settings.running) { _, _ in offerAnalytics() }
@@ -75,7 +95,7 @@ struct SettingsView: View {
         switch section {
         case "Сегодня": return "Статистика на этом Mac"
         case "Основные": return "Русский и английский в привычных приложениях."
-        case "Шорткаты": return "Назначьте клавиши или сочетание одних модификаторов."
+        case "Шорткаты": return "Назначьте клавиши для быстрых действий."
         case "Правила": return "Какие слова исправлять, а какие оставлять как есть."
         case "Профили": return "Отдельный режим переключения для каждого приложения."
         case "Luna": return "Исправление ошибок по вашему запросу."
@@ -238,7 +258,7 @@ struct SettingsView: View {
                     Text("Статус сверху подтверждает локальный вход в Codex. Кнопка с примером проверяет доступ к модели и соединение.")
                 }.font(.callout).foregroundStyle(.secondary)
             }
-        }.formStyle(.grouped)
+        }.formStyle(.grouped).scrollContentBackground(.hidden)
         .onAppear { codex.refresh() }
         .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in
             if section == "Luna" { codex.refresh() }
@@ -277,7 +297,7 @@ struct SettingsView: View {
                     Toggle(label,isOn:Binding(get:{settings.value.cancelKeys.contains(key)},set:{ if $0 { settings.value.cancelKeys.insert(key) } else { settings.value.cancelKeys.remove(key) } })).toggleStyle(.button)
                 } }
             }
-        }.formStyle(.grouped)
+        }.formStyle(.grouped).scrollContentBackground(.hidden)
     }
     @ViewBuilder func layoutOptions(russian: Bool) -> some View {
         ForEach(Layouts.all.compactMap { s -> (String,String)? in
@@ -285,30 +305,115 @@ struct SettingsView: View {
             return (id,name)
         },id:\.0) { id,name in Text(["com.apple.keylayout.Russian":"Русская", "com.apple.keylayout.RussianWin":"Русская — ПК" ][id] ?? name).tag(id) }
     }
+    private let shortcutRows: [(title: String, detail: String)] = [
+        ("Автопереключение", "Включить или выключить"),
+        ("Исправить слово или выделение", "Повторное нажатие отменяет исправление"),
+        ("Сменить регистр", "Для выделенного текста"),
+        ("Сменить раскладку", ""),
+        ("Исправить сразу", "Применить исправление Luna"),
+        ("Проверить перед заменой", "Посмотреть исправление Luna")
+    ]
+
     var shortcuts: some View {
-        Form {
-            Section {
-                ForEach(Array(["Включить / выключить автопереключение","Исправить слово или выделение / отменить исправление","Сменить регистр выделенного текста","Сменить раскладку","Luna: исправить сразу","Luna: проверить перед заменой"].enumerated()),id:\.offset) { i,name in
-                    VStack(alignment:.leading,spacing:12) {
-                        Text(name)
-                        HStack {
-                            Button { engine.beginShortcutRecording(i) } label: {
-                                Text(settings.recording == i ? (settings.recordingPreview ?? "Нажмите сочетание…") : shortcutLabel(settings.value.shortcuts[i])).font(.system(size:settings.recording == i || !settings.value.shortcuts[i].enabled ? 13 : 20,weight:.medium)).frame(minWidth:170,minHeight:28)
-                            }.disabled(!settings.running)
-                            if settings.value.shortcuts[i].enabled { Button("Сбросить",systemImage:"xmark.circle") { settings.value.shortcuts[i] = Shortcut() }.labelStyle(.iconOnly).buttonStyle(.borderless) }
-                        }
-                    }.padding(.vertical,6)
+        ScrollView {
+            VStack(alignment:.leading,spacing:16) {
+                shortcutGroup("Раскладка и текст", indices: 0..<4)
+                shortcutGroup("Luna", indices: 4..<6)
+                HStack(alignment:.top,spacing:16) {
+                    Text("Нажмите на шорткат, чтобы изменить его. Два быстрых нажатия записываются как ×2. Левая и правая стороны клавиатуры различаются. Esc отменяет запись. Двойной шорткат с обычной клавишей резервирует оба нажатия.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal:false,vertical:true)
+                    Spacer(minLength:0)
+                    Button("По умолчанию") {
+                        engine.cancelShortcutRecording()
+                        settings.value.shortcuts = [Shortcut(),Shortcut(modifiers:Shortcut.option),Shortcut(key:6,modifiers:Shortcut.control | Shortcut.option),Shortcut(),Preferences.lunaShortcut,Preferences.lunaReviewShortcut]
+                    }.controlSize(.regular)
                 }
-            } footer: { Text("Для ⌘⌥⇧ нажмите все три клавиши и отпустите. Escape отменяет запись. Нажмите клавишу один или два раза. Левые и правые модификаторы различаются. Двойной шорткат с обычной клавишей резервирует оба нажатия.") }
-            Button("По умолчанию") { settings.value.shortcuts = [Shortcut(),Shortcut(modifiers:Shortcut.option),Shortcut(key:6,modifiers:Shortcut.control | Shortcut.option),Shortcut(),Preferences.lunaShortcut,Preferences.lunaReviewShortcut] }
-        }.formStyle(.grouped)
+            }.padding(.horizontal,26).padding(.bottom,22)
+        }
     }
+
+    private func shortcutGroup(_ title: String, indices: Range<Int>) -> some View {
+        VStack(alignment:.leading,spacing:8) {
+            Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                .padding(.leading,2)
+            VStack(spacing:0) {
+                ForEach(indices,id:\.self) { i in
+                    if i != indices.lowerBound { Divider() }
+                    HStack(spacing:10) {
+                        VStack(alignment:.leading,spacing:3) {
+                            Text(shortcutRows[i].title).font(.system(size:13.5,weight:.semibold))
+                            if !shortcutRows[i].detail.isEmpty {
+                                Text(shortcutRows[i].detail).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }.fixedSize(horizontal:false,vertical:true)
+                        Spacer(minLength:6)
+                        shortcutKey(i)
+                        Button {
+                            if settings.recording == i { engine.cancelShortcutRecording() }
+                            settings.value.shortcuts[i] = Shortcut()
+                        } label: {
+                            Image(systemName:"xmark.circle").font(.system(size:13))
+                                .foregroundStyle(.secondary).frame(width:24,height:28)
+                        }.buttonStyle(.plain)
+                            .opacity(settings.value.shortcuts[i].enabled ? 1 : 0)
+                            .disabled(!settings.value.shortcuts[i].enabled)
+                            .accessibilityHidden(!settings.value.shortcuts[i].enabled)
+                            .help("Сбросить шорткат")
+                            .accessibilityLabel("Сбросить: \(shortcutRows[i].title)")
+                    }.frame(minHeight:60)
+                }
+            }.padding(.horizontal,14)
+                .background(cardSurface,in:RoundedRectangle(cornerRadius:12))
+                .overlay(RoundedRectangle(cornerRadius:12).strokeBorder(border))
+        }
+    }
+
+    private func shortcutKey(_ i: Int) -> some View {
+        let shortcut = settings.value.shortcuts[i]
+        let recording = settings.recording == i
+        let assigned = shortcut.enabled
+        let active = recording || assigned
+        return Button {
+            engine.beginShortcutRecording(i)
+        } label: {
+            Group {
+                if recording {
+                    Text(settings.recordingPreview ?? "Нажмите клавиши…")
+                        .font(.system(size:12,weight:.medium))
+                } else if assigned {
+                    let label = shortcutLabel(shortcut)
+                    if shortcut.physicalModifier != nil,
+                       let split = label.firstIndex(of:" ") {
+                        HStack(spacing:5) {
+                            Text(String(label[..<split])).font(.system(size:11,weight:.medium)).foregroundStyle(.secondary)
+                            Text(String(label[label.index(after:split)...])).font(.system(size:15,weight:.semibold))
+                        }
+                    } else {
+                        Text(label).font(.system(size:16,weight:.semibold))
+                    }
+                } else {
+                    Text("Назначить").font(.system(size:12,weight:.medium)).foregroundStyle(.secondary)
+                }
+            }.lineLimit(1).padding(.horizontal,8).frame(minWidth:112,minHeight:33)
+                .background(recording ? Color.accentColor.opacity(0.15) : active ? keySurface : .clear,
+                            in:RoundedRectangle(cornerRadius:7))
+                .overlay(RoundedRectangle(cornerRadius:7)
+                    .strokeBorder(recording ? Color.accentColor : Color.primary.opacity(0.16),
+                                  style:StrokeStyle(lineWidth:1,dash:active ? [] : [3,3])))
+                .contentShape(RoundedRectangle(cornerRadius:7))
+        }.buttonStyle(.plain)
+            .disabled(!settings.running)
+            .help("Нажмите и введите сочетание. Esc отменяет запись.")
+            .accessibilityLabel("\(shortcutRows[i].title): \(recording ? "Запись" : shortcutLabel(shortcut))")
+    }
+
     var rules: some View {
         VStack(spacing:0) {
             Form {
                 Toggle("Включить самообучение",isOn:$settings.value.learning)
                 Toggle("Предлагать самообучение после отмены исправления",isOn:$settings.value.showLearningPrompt)
-            }.formStyle(.grouped).frame(height:140)
+            }.formStyle(.grouped).scrollContentBackground(.hidden).frame(height:140)
             if settings.value.rules.isEmpty {
                 ContentUnavailableView("Правил пока нет",systemImage:"text.badge.plus",description:Text("Добавьте слово, сочетание букв или регулярное выражение."))
                     .frame(maxWidth:.infinity,maxHeight:.infinity)
@@ -322,7 +427,7 @@ struct SettingsView: View {
                         Button("Удалить",systemImage:"minus.circle") { settings.value.rules.removeAll { $0.id == rule.id } }.labelStyle(.iconOnly).buttonStyle(.borderless)
                     }.padding(.vertical,5)
                 }
-            }.listStyle(.inset) }
+            }.listStyle(.inset).scrollContentBackground(.hidden) }
             HStack { Button("Добавить правило",systemImage:"plus") { editing = nil; newRule = true }; Spacer(); Text("Правил: \(settings.value.rules.count)").foregroundStyle(.secondary).font(.caption) }.controlSize(.large).padding(24)
         }
     }
@@ -335,7 +440,7 @@ struct SettingsView: View {
                     HStack { Toggle(name,isOn:Binding(get:{settings.value.sounds.contains(id)},set:{ if $0 { settings.value.sounds.insert(id) } else { settings.value.sounds.remove(id) } })); Button("Прослушать",systemImage:"play.circle") { engine.sound(id) }.labelStyle(.iconOnly).buttonStyle(.borderless) }
                 }
             }.disabled(!settings.value.sound)
-        }.formStyle(.grouped)
+        }.formStyle(.grouped).scrollContentBackground(.hidden)
     }
     var about: some View {
         Form {
@@ -372,7 +477,7 @@ struct SettingsView: View {
                 }
                 Link("Версии на GitHub", destination: URL(string: "https://github.com/rshagiev/punto-switcher/releases")!)
             }
-        }.formStyle(.grouped)
+        }.formStyle(.grouped).scrollContentBackground(.hidden)
     }
 }
 
