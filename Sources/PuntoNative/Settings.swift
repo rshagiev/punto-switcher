@@ -56,6 +56,7 @@ final class Settings: ObservableObject {
     @Published var running = false
     @Published var message = ""
     @Published var recording: Int?
+    @Published var recordingPreview: String?
     @Published var loginError = ""
     @Published var showConversionDiagnostics = false
     let folder: URL
@@ -200,11 +201,20 @@ final class Settings: ObservableObject {
 
 func shortcutLabel(_ s: Shortcut) -> String {
     guard s.enabled else { return "Не задано" }
+    if let modifier = s.physicalModifier {
+        let side: String
+        switch modifier {
+        case .leftShift, .leftControl, .leftOption, .leftCommand: side = "Левый"
+        default: side = "Правый"
+        }
+        let symbol = [Shortcut.shift:"⇧", Shortcut.control:"⌃", Shortcut.option:"⌥", Shortcut.command:"⌘"][modifier.flag] ?? ""
+        return "\(side) \(symbol)" + (s.isDoubleTap ? " ×2" : "")
+    }
     var text = ""
     for (f,c) in [(Shortcut.control,"⌃"),(Shortcut.option,"⌥"),(Shortcut.shift,"⇧"),(Shortcut.command,"⌘")] where s.modifiers & f != 0 { text += c }
     if let k = s.key {
         let names: [UInt16:String] = [36:"↩",47:".",48:"⇥",49:"Пробел",51:"⌫",53:"⎋",117:"⌦",123:"←",124:"→",125:"↓",126:"↑"]
         text += names[k] ?? Layouts.keyName(k)
     }
-    return text
+    return text + (s.isDoubleTap ? " ×2" : "")
 }

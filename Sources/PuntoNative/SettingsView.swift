@@ -178,13 +178,13 @@ struct SettingsView: View {
     private func lunaShortcut(_ title:String,index:Int) -> some View {
         LabeledContent(title) {
             HStack(spacing:8) {
-                Button { settings.recording = index; engine.shortcutRecorder.reset() } label: {
-                    Text(settings.recording == index ? "Нажмите сочетание…" : shortcutLabel(settings.value.shortcuts[index]))
+                Button { engine.beginShortcutRecording(index) } label: {
+                    Text(settings.recording == index ? (settings.recordingPreview ?? "Нажмите сочетание…") : shortcutLabel(settings.value.shortcuts[index]))
                         .frame(minWidth:130)
                 }.disabled(!settings.running)
                 .help("Нажмите и введите своё сочетание. Escape отменяет запись.")
                 if settings.recording == index {
-                    Button("Отмена") { settings.recording = nil; engine.shortcutRecorder.reset() }
+                    Button("Отмена") { engine.cancelShortcutRecording() }
                 }
             }
         }
@@ -292,14 +292,14 @@ struct SettingsView: View {
                     VStack(alignment:.leading,spacing:12) {
                         Text(name)
                         HStack {
-                            Button { settings.recording = i; engine.shortcutRecorder.reset() } label: {
-                                Text(settings.recording == i ? "Нажмите сочетание…" : shortcutLabel(settings.value.shortcuts[i])).font(.system(size:settings.recording == i || !settings.value.shortcuts[i].enabled ? 13 : 20,weight:.medium)).frame(minWidth:170,minHeight:28)
+                            Button { engine.beginShortcutRecording(i) } label: {
+                                Text(settings.recording == i ? (settings.recordingPreview ?? "Нажмите сочетание…") : shortcutLabel(settings.value.shortcuts[i])).font(.system(size:settings.recording == i || !settings.value.shortcuts[i].enabled ? 13 : 20,weight:.medium)).frame(minWidth:170,minHeight:28)
                             }.disabled(!settings.running)
                             if settings.value.shortcuts[i].enabled { Button("Сбросить",systemImage:"xmark.circle") { settings.value.shortcuts[i] = Shortcut() }.labelStyle(.iconOnly).buttonStyle(.borderless) }
                         }
                     }.padding(.vertical,6)
                 }
-            } footer: { Text("Для ⌘⌥⇧ нажмите все три клавиши и отпустите. Escape отменяет запись. Сочетание с буквенной клавишей срабатывает при её нажатии.") }
+            } footer: { Text("Для ⌘⌥⇧ нажмите все три клавиши и отпустите. Escape отменяет запись. Нажмите клавишу один или два раза. Левые и правые модификаторы различаются. Двойной шорткат с обычной клавишей резервирует оба нажатия.") }
             Button("По умолчанию") { settings.value.shortcuts = [Shortcut(),Shortcut(modifiers:Shortcut.option),Shortcut(key:6,modifiers:Shortcut.control | Shortcut.option),Shortcut(),Preferences.lunaShortcut,Preferences.lunaReviewShortcut] }
         }.formStyle(.grouped)
     }

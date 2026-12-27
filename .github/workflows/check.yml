@@ -16,6 +16,7 @@ jobs:
           codesign --verify --strict "$checks"
           "$checks"
       - run: bash Scripts/check-keyboard-setup.sh
+      - run: bash Scripts/check-self-learning.sh
       - run: bash Scripts/build-app.sh
       - run: bash Scripts/audit-bundle.sh
       - name: Audit a bundle with update and analytics configuration
