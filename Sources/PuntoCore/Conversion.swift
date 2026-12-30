@@ -41,7 +41,7 @@ public enum LayoutConversion {
     }
 }
 
-/// Resolves only trailing comma/period ambiguity; internal physical keys stay intact.
+/// Keep internal physical keys intact when separating terminal punctuation.
 public enum TrailingPunctuation {
     public struct Endings {
         // extract-endings.py writes sorted, LF-terminated UTF-8. Keep one
@@ -96,6 +96,21 @@ public enum TrailingPunctuation {
         decision: (String) -> AutoRules.Decision,
         shouldConvert: (String) -> Bool
     ) -> (word: String, suffix: String)? {
+        // Preserve visible punctuation on vocabulary matches only. For other
+        // words a comma or period can itself be a Russian letter (pyf. → знаю).
+        let suffix = text.reversed().prefix { ".,!?:;)»…".contains($0) }
+        if !suffix.isEmpty && suffix.count < text.count {
+            let full = decision(text)
+            if full == .userRuleBlocks { return nil }
+            if full == .userRuleAllows { return shouldConvert(text) ? (text, "") : nil }
+            let stem = String(text.dropLast(suffix.count))
+            switch decision(stem) {
+            case .knownTerm, .userRuleBlocks: return nil
+            case .termSource, .userRuleAllows:
+                return shouldConvert(stem) ? (stem, String(suffix.reversed())) : nil
+            default: break
+            }
+        }
         guard text.last == "," || text.last == "." else {
             return shouldConvert(text) ? (text, "") : nil
         }
@@ -104,7 +119,7 @@ public enum TrailingPunctuation {
         var word = text
         while !word.isEmpty {
             let rule = decision(word)
-            if rule == .userRuleBlocks { return nil }
+            if rule == .userRuleBlocks || rule == .knownTerm { return nil }
             let hasEnding = word.last == "," || word.last == "."
             if rule == .userRuleAllows || !hasEnding || isRussianWord(word) {
                 if shouldConvert(word) { return (word, String(text.dropFirst(word.count))) }
@@ -195,9 +210,9 @@ public struct OriginalRule: Sendable {
 public final class AutoRules {
     public enum Decision: String {
         case invalidWord, userRuleAllows, userRuleBlocks, triggerMissing, pendingUserRule
-        case dictionaryAllows, dictionaryBlocks, dictionaryMiss
+        case dictionaryAllows, dictionaryBlocks, dictionaryMiss, knownTerm, termSource
 
-        public var converts: Bool { self == .userRuleAllows || self == .dictionaryAllows }
+        public var converts: Bool { self == .userRuleAllows || self == .dictionaryAllows || self == .termSource }
     }
 
     public let count: Int
@@ -263,7 +278,34 @@ public final class AutoRules {
     private var sensitive = RuleIndex()
     private var insensitive = RuleIndex()
     private let blocked: [Bool]
-    public init(dictionary: String = "", triggers: String = "") {
+    // Keep the original dictionary reproducible. Only the live vocabulary adds
+    // exact terms, after user rules and before the legacy substring matches.
+    private static let yoTerms: Set<String> = [
+        "её", "ещё", "неё", "нём", "идёт", "чём", "счёт", "ушёл", "днём", "чё",
+        "даёт", "чёрный", "трёх", "звёзды", "учёные", "чёрт", "шёл", "путём",
+        "лёд", "звёзд", "поёт", "вёл", "чёрные", "вошёл", "слёзы", "зашёл",
+        "пёс", "идёшь", "мёртвых", "съёмки", "шьёт", "сжёг"
+    ]
+    private static let terms: Set<String> = [
+        "llm", "llms", "json", "jsx", "jwt", "cv", "lgtm", "diy",
+        "lmao", "rofl", "ngl", "irl", "idc", "tbh", "tldr", "lfg", "rly",
+        "ллм", "ллмы", "ллмка", "ллмки", "ллмок", "гпт", "чатгпт", "чатжпт", "иишка",
+        "впн", "фпс", "тг", "тгк", "дс", "тт", "пж", "пжл", "пжлст", "кмк", "нзч",
+        "омг", "лмао", "ггвп", "чд", "чз", "чзх"
+    ]
+    // Only opt into new reverse mappings when the source is unambiguous.
+    // For instance, protecting тг must not force nu to switch.
+    private static let extraSources = Set(["ллм", "ллмки", "иишка", "кмк", "нзч", "ггвп"].map {
+        LayoutConversion.convert($0, toRussian: false)
+    })
+    private static let termSources = Set(terms.map {
+        LayoutConversion.convert($0, toRussian: $0.first!.isASCII)
+    })
+    private static let appleYoSources = Set(yoTerms.map { LayoutConversion.convert($0, toRussian: false) })
+    private static let pcYoSources = Set(yoTerms.map { LayoutConversion.convert($0, toRussian: false, pc: true) })
+    private let useModernTerms: Bool
+    public init(dictionary: String = "", triggers: String = "", useModernTerms: Bool = false) {
+        self.useModernTerms = useModernTerms
         let parsed = dictionary.components(separatedBy: .newlines).compactMap(OriginalRule.init)
         let rules = parsed.filter { $0.flags & 32 != 0 } + parsed.filter { $0.flags & 16 != 0 } + parsed.filter { $0.flags & 48 == 0 }
         count = rules.count
@@ -273,12 +315,18 @@ public final class AutoRules {
             else { insensitive.add(rule.folded, flags:rule.flags, rank:Int32(rank)) }
         }
         self.triggers = Set(triggers.components(separatedBy: .newlines).filter { !$0.isEmpty }.map { $0.lowercased() })
+        if useModernTerms {
+            // Defer early triggers such as фп until we can distinguish фпс.
+            for term in Self.terms {
+                for end in term.indices { self.triggers.remove(String(term[..<end])) }
+            }
+        }
     }
     public func shouldConvert(_ word: String, completed: Bool, userRules: [UserRule]) -> Bool {
         decision(for: word, completed: completed, userRules: userRules).converts
     }
 
-    public func decision(for word: String, completed: Bool, userRules: [UserRule], typedWord: String? = nil) -> Decision {
+    public func decision(for word: String, completed: Bool, userRules: [UserRule], typedWord: String? = nil, pc: Bool = false) -> Decision {
         guard !word.isEmpty, word.count < 256 else { return .invalidWord }
         let typed = typedWord ?? word
         for rule in userRules where completed || rule.mode == .prefix || rule.mode == .regex {
@@ -288,8 +336,17 @@ public final class AutoRules {
                 return rule.switches ? .userRuleAllows : .userRuleBlocks
             }
         }
+        let folded = word.lowercased()
+        if useModernTerms {
+            // Apple ё normalizes to a backslash for the legacy index. Use
+            // the actual spelling and the active physical map for these terms.
+            let literal = typed == word ? folded : typed.lowercased()
+            if Self.terms.contains(literal) || Self.yoTerms.contains(literal) { return .knownTerm }
+            if completed && (Self.extraSources.contains(literal) ||
+                (pc ? Self.pcYoSources : Self.appleYoSources).contains(literal)) { return .termSource }
+        }
         if !completed {
-            guard triggers.contains(word.lowercased()) else { return .triggerMissing }
+            guard triggers.contains(folded) else { return .triggerMissing }
             // Before accepting a trigger the original checks whether the typed prefix
             // could still grow into an active literal user rule. Contains rules are
             // evaluated on completion; they must not suppress a trigger mid-word.
@@ -303,9 +360,11 @@ public final class AutoRules {
             // ordinary dictionary to agree before switching during typing.
         }
         // Select the earliest matching rule, preserving the original's A / E / ordinary ordering.
-        let rank = min(insensitive.firstMatch(word.lowercased()), sensitive.firstMatch(word))
+        let rank = min(insensitive.firstMatch(folded), sensitive.firstMatch(word))
         guard rank != .max else { return .dictionaryMiss }
-        return blocked[Int(rank)] ? .dictionaryBlocks : .dictionaryAllows
+        if blocked[Int(rank)] { return .dictionaryBlocks }
+        if useModernTerms && completed && Self.termSources.contains(folded) { return .termSource }
+        return .dictionaryAllows
     }
 }
 

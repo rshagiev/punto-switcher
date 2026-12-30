@@ -19,6 +19,7 @@ struct SelfLearningChecks {
             try checks.testRangeReadback()
             try checks.testTerminalReplay()
             try checks.testSystemLayouts()
+            try checks.testModernTerms()
             try checks.testOneAutomaticSwitchPerWord()
             try checks.testEarlyCorrectionKeepsPunctuationInUndo()
             try checks.testModifierChordFiresOnlyOnFinalRelease()
@@ -136,6 +137,40 @@ struct SelfLearningChecks {
         settings.flush()
         let stored = try JSONDecoder().decode(Preferences.self, from: Data(contentsOf: file))
         try check(stored.english == us && stored.russian == pc && stored.automatic)
+    }
+
+    func testModernTerms() throws {
+        let engine = try makeEngine(learning: false, showPrompt: false)
+        engine.settings.value.english = "com.apple.keylayout.ABC"
+        for layout in ["com.apple.keylayout.Russian", "com.apple.keylayout.RussianWin"] {
+            engine.settings.value.russian = layout
+            for (typed, expected) in [("ддь", "llm"), ("ДДЬ", "LLM"), ("Ддь", "Llm"),
+                                      ("ддьы", "llms"), ("kkv", "ллм"), ("KKV", "ЛЛМ"),
+                                      ("kkvrb", "ллмки"), ("мзт", "vpn"), ("dgy", "впн")] {
+                engine.ownerSource = typed.first!.isASCII ? engine.settings.value.english : layout
+                try check(engine.shouldAutomaticallyConvert(typed, completed: true))
+                try check(engine.convert(typed) == expected)
+            }
+            let pc = layout.hasSuffix("Win")
+            engine.ownerSource = engine.settings.value.english
+            for expected in ["ещё", "её", "идёт", "счёт", "сжёг", "шьёт"] {
+                let input = LayoutConversion.convert(expected, toRussian: false, pc: pc)
+                try check(engine.shouldAutomaticallyConvert(input, completed: true))
+                try check(engine.convert(input) == expected)
+            }
+            for term in ["шьёт", "сжёг", "llm", "LLMs", "ллм", "ЛЛМ", "ллмка", "гпт", "чатгпт", "JSON",
+                         "впн", "тг", "nu", "кмк", "пж", "фпс", "чзх", "лмао", "rofl", "lmao", "см", "cv"] {
+                engine.ownerSource = term.first!.isASCII ? engine.settings.value.english : layout
+                for length in 1...term.count {
+                    try check(!engine.shouldAutomaticallyConvert(String(term.prefix(length)), completed: false))
+                }
+                try check(!engine.shouldAutomaticallyConvert(term, completed: true))
+            }
+        }
+        engine.ownerSource = engine.settings.value.english
+        engine.settings.value.rules = [UserRule(text: "kkv"), UserRule(text: "llm", switches: true)]
+        try check(!engine.shouldAutomaticallyConvert("kkv", completed: true))
+        try check(engine.shouldAutomaticallyConvert("llm", completed: true))
     }
 
     func testOneAutomaticSwitchPerWord() throws {
