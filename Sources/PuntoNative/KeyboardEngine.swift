@@ -806,7 +806,7 @@ final class KeyboardEngine {
         guard let candidate = TrailingPunctuation.conversionCandidate(word, isRussianWord: {
                   ownerSource == settings.value.english && endings.contains(convert($0))
               }, decision: {
-                  rules.decision(for:normalize($0),completed:true,userRules:settings.value.rules,typedWord:$0)
+                  rules.decision(for:normalize($0),completed:true,userRules:settings.value.rules,typedWord:$0,pc:settings.value.russian.contains("Win"))
               }, shouldConvert: {
                   shouldAutomaticallyConvert($0,completed:true,boundary:boundary.rawValue,source:source)
               }) else { return .skipped }
@@ -836,7 +836,7 @@ final class KeyboardEngine {
             return false
         }
         let normalized = normalize(word)
-        let decision = rules.decision(for:normalized,completed:completed,userRules:settings.value.rules,typedWord:word)
+        let decision = rules.decision(for:normalized,completed:completed,userRules:settings.value.rules,typedWord:word,pc:settings.value.russian.contains("Win"))
         if completed || decision != .triggerMissing {
             diagnose(completed ? .boundary : .whileTyping, decision.rawValue, word: word, boundary: boundary, source: source)
         }

@@ -151,7 +151,14 @@ struct SelfLearningChecks {
                 try check(engine.shouldAutomaticallyConvert(typed, completed: true))
                 try check(engine.convert(typed) == expected)
             }
-            for term in ["llm", "LLMs", "ллм", "ЛЛМ", "ллмка", "гпт", "чатгпт", "JSON",
+            let pc = layout.hasSuffix("Win")
+            engine.ownerSource = engine.settings.value.english
+            for expected in ["ещё", "её", "идёт", "счёт", "сжёг", "шьёт"] {
+                let input = LayoutConversion.convert(expected, toRussian: false, pc: pc)
+                try check(engine.shouldAutomaticallyConvert(input, completed: true))
+                try check(engine.convert(input) == expected)
+            }
+            for term in ["шьёт", "сжёг", "llm", "LLMs", "ллм", "ЛЛМ", "ллмка", "гпт", "чатгпт", "JSON",
                          "впн", "тг", "nu", "кмк", "пж", "фпс", "чзх", "лмао", "rofl", "lmao", "см", "cv"] {
                 engine.ownerSource = term.first!.isASCII ? engine.settings.value.english : layout
                 for length in 1...term.count {

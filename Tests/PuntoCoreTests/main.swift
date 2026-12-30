@@ -82,7 +82,7 @@ final class CoreTests {
                     return String(word.map { map[$0] ?? $0 })
                 }
                 func decision(_ word: String) -> AutoRules.Decision {
-                    rules.decision(for: normalize(word, russian: !toRussian), completed: true, userRules: [], typedWord: word)
+                    rules.decision(for: normalize(word, russian: !toRussian), completed: true, userRules: [], typedWord: word, pc: pc)
                 }
                 func accepts(_ word: String) -> Bool {
                     let d = decision(word)
@@ -91,6 +91,8 @@ final class CoreTests {
                     return d != .dictionaryAllows || !rules.shouldConvert(normalize(converted, russian: toRussian), completed: true, userRules: [])
                 }
                 let cases = toRussian ? [
+                    ("kkv?!", "ллм?!"), ("llm!", "llm!"), ("JWT:", "JWT:"),
+                    (LayoutConversion.convert("ещё", toRussian: false, pc: pc) + "!", "ещё!"),
                     ("llm,", "llm,"), ("JSON.", "JSON."), ("kkv...", "ллм..."),
                     ("ghbdtn,", "привет,"), ("ghbdtn.", "привет."), ("ghbdtn...", "привет..."),
                     ("pyf.", "знаю"), ("Pyf.,", "Знаю,"), ("pyf....", "знаю..."),
@@ -99,7 +101,8 @@ final class CoreTests {
                     ("ntcn,", "тест,"), ("crf;e,", "скажу,"), ("k.,jdm", "любовь"), ("hf,jnf", "работа"), (".uj", "юго"),
                     ("hello,", "hello,"), ("hello.", "hello."), ("3.14", "3.14"), ("example.com", "example.com")
                 ] : [
-                    ("ддь,", "llm,"), ("ДДЬ.", "LLM."), ("ллм...", "ллм..."),
+                    ("ллм?", "ллм?"), ("тг!", "тг!"), ("пж)", "пж)"), ("ддь?!", "llm?!"),
+                    ("шьёт", "шьёт"), ("сжёг.", "сжёг."), ("ддь,", "llm,"), ("ДДЬ.", "LLM."), ("ллм...", "ллм..."),
                     ("руддщ,", "hello,"), ("руддщ.", "hello."), ("привет,", "привет,"),
                     ("любовь.", "любовь."), ("бюро", "бюро")
                 ]
