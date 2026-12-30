@@ -104,7 +104,7 @@ public enum TrailingPunctuation {
         var word = text
         while !word.isEmpty {
             let rule = decision(word)
-            if rule == .userRuleBlocks { return nil }
+            if rule == .userRuleBlocks || rule == .knownTerm { return nil }
             let hasEnding = word.last == "," || word.last == "."
             if rule == .userRuleAllows || !hasEnding || isRussianWord(word) {
                 if shouldConvert(word) { return (word, String(text.dropFirst(word.count))) }
@@ -195,7 +195,7 @@ public struct OriginalRule: Sendable {
 public final class AutoRules {
     public enum Decision: String {
         case invalidWord, userRuleAllows, userRuleBlocks, triggerMissing, pendingUserRule
-        case dictionaryAllows, dictionaryBlocks, dictionaryMiss
+        case dictionaryAllows, dictionaryBlocks, dictionaryMiss, knownTerm
 
         public var converts: Bool { self == .userRuleAllows || self == .dictionaryAllows }
     }
@@ -263,7 +263,23 @@ public final class AutoRules {
     private var sensitive = RuleIndex()
     private var insensitive = RuleIndex()
     private let blocked: [Bool]
-    public init(dictionary: String = "", triggers: String = "") {
+    // Keep the original dictionary reproducible. Only the live vocabulary adds
+    // exact terms, after user rules and before the legacy substring matches.
+    private static let terms: Set<String> = [
+        "llm", "llms", "json", "jsx", "jwt", "cv", "lgtm", "diy",
+        "lmao", "rofl", "ngl", "irl", "idc", "tbh", "tldr", "lfg", "rly",
+        "ллм", "ллмы", "ллмка", "ллмки", "ллмок", "гпт", "чатгпт", "чатжпт", "иишка",
+        "впн", "фпс", "тг", "тгк", "дс", "тт", "пж", "пжл", "пжлст", "кмк", "нзч",
+        "омг", "лмао", "ггвп", "чд", "чз", "чзх"
+    ]
+    // Only opt into new reverse mappings when the source is unambiguous.
+    // For instance, protecting тг must not force nu to switch.
+    private static let extraSources = Set(["ллм", "ллмки", "иишка", "кмк", "нзч", "ггвп"].map {
+        LayoutConversion.convert($0, toRussian: false)
+    })
+    private let useModernTerms: Bool
+    public init(dictionary: String = "", triggers: String = "", useModernTerms: Bool = false) {
+        self.useModernTerms = useModernTerms
         let parsed = dictionary.components(separatedBy: .newlines).compactMap(OriginalRule.init)
         let rules = parsed.filter { $0.flags & 32 != 0 } + parsed.filter { $0.flags & 16 != 0 } + parsed.filter { $0.flags & 48 == 0 }
         count = rules.count
@@ -273,6 +289,12 @@ public final class AutoRules {
             else { insensitive.add(rule.folded, flags:rule.flags, rank:Int32(rank)) }
         }
         self.triggers = Set(triggers.components(separatedBy: .newlines).filter { !$0.isEmpty }.map { $0.lowercased() })
+        if useModernTerms {
+            // Defer early triggers such as фп until we can distinguish фпс.
+            for term in Self.terms {
+                for end in term.indices { self.triggers.remove(String(term[..<end])) }
+            }
+        }
     }
     public func shouldConvert(_ word: String, completed: Bool, userRules: [UserRule]) -> Bool {
         decision(for: word, completed: completed, userRules: userRules).converts
@@ -288,8 +310,13 @@ public final class AutoRules {
                 return rule.switches ? .userRuleAllows : .userRuleBlocks
             }
         }
+        let folded = word.lowercased()
+        if useModernTerms {
+            if Self.terms.contains(folded) { return .knownTerm }
+            if completed && Self.extraSources.contains(folded) { return .dictionaryAllows }
+        }
         if !completed {
-            guard triggers.contains(word.lowercased()) else { return .triggerMissing }
+            guard triggers.contains(folded) else { return .triggerMissing }
             // Before accepting a trigger the original checks whether the typed prefix
             // could still grow into an active literal user rule. Contains rules are
             // evaluated on completion; they must not suppress a trigger mid-word.
@@ -303,7 +330,7 @@ public final class AutoRules {
             // ordinary dictionary to agree before switching during typing.
         }
         // Select the earliest matching rule, preserving the original's A / E / ordinary ordering.
-        let rank = min(insensitive.firstMatch(word.lowercased()), sensitive.firstMatch(word))
+        let rank = min(insensitive.firstMatch(folded), sensitive.firstMatch(word))
         guard rank != .max else { return .dictionaryMiss }
         return blocked[Int(rank)] ? .dictionaryBlocks : .dictionaryAllows
     }

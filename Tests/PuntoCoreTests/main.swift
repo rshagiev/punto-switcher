@@ -91,6 +91,7 @@ final class CoreTests {
                     return d != .dictionaryAllows || !rules.shouldConvert(normalize(converted, russian: toRussian), completed: true, userRules: [])
                 }
                 let cases = toRussian ? [
+                    ("llm,", "llm,"), ("JSON.", "JSON."), ("kkv...", "ллм..."),
                     ("ghbdtn,", "привет,"), ("ghbdtn.", "привет."), ("ghbdtn...", "привет..."),
                     ("pyf.", "знаю"), ("Pyf.,", "Знаю,"), ("pyf....", "знаю..."),
                     ("ltkf.", "делаю"), ("[kt,", "хлеб"), ("[kt,.", "хлеб."),
@@ -98,6 +99,7 @@ final class CoreTests {
                     ("ntcn,", "тест,"), ("crf;e,", "скажу,"), ("k.,jdm", "любовь"), ("hf,jnf", "работа"), (".uj", "юго"),
                     ("hello,", "hello,"), ("hello.", "hello."), ("3.14", "3.14"), ("example.com", "example.com")
                 ] : [
+                    ("ддь,", "llm,"), ("ДДЬ.", "LLM."), ("ллм...", "ллм..."),
                     ("руддщ,", "hello,"), ("руддщ.", "hello."), ("привет,", "привет,"),
                     ("любовь.", "любовь."), ("бюро", "бюро")
                 ]
@@ -276,7 +278,7 @@ tests.testRuleOrderAndUserOverride()
 print("PASS: \(checks) assertions")
 let root = URL(fileURLWithPath:FileManager.default.currentDirectoryPath)
 if let dictionary = try? String(contentsOf:root.appendingPathComponent("Resources/ps.dat.txt"),encoding:.utf8), let triggers = try? String(contentsOf:root.appendingPathComponent("Resources/triggers.dat.txt"),encoding:.utf8) {
-    let actual = AutoRules(dictionary:dictionary,triggers:triggers)
+    let actual = AutoRules(dictionary:dictionary,triggers:triggers,useModernTerms:true)
     tests.testBundledPunctuationCandidates(actual)
     for word in ["DSL","dsl"] {
         XCTAssertFalse(actual.shouldConvert(word,completed:false,userRules:[]))

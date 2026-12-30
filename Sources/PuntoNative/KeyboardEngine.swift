@@ -122,7 +122,7 @@ final class KeyboardEngine {
         self.captureTapFocus = captureTapFocus
         let root = resources ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("Resources")
         endings = .init(resources: root)
-        rules = AutoRules(dictionary: (try? String(contentsOf: root.appendingPathComponent("ps.dat.txt"), encoding: .utf8)) ?? "", triggers: (try? String(contentsOf: root.appendingPathComponent("triggers.dat.txt"), encoding: .utf8)) ?? "")
+        rules = AutoRules(dictionary: (try? String(contentsOf: root.appendingPathComponent("ps.dat.txt"), encoding: .utf8)) ?? "", triggers: (try? String(contentsOf: root.appendingPathComponent("triggers.dat.txt"), encoding: .utf8)) ?? "", useModernTerms: true)
         lastApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
         lastInputSource = Layouts.currentID
         inputSourceObserver = DistributedNotificationCenter.default().addObserver(forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object:nil, queue:.main) { [weak self] _ in self?.inputSourceChanged() }
