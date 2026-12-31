@@ -183,10 +183,12 @@ final class KeyboardEngine {
             }
         }
         maintenance = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            self.settings.flush()
-            if let tap = self.tap, !CGEvent.tapIsEnabled(tap: tap) { self.recoverTap() }
+            self?.performMaintenance()
         }
+    }
+    func performMaintenance() {
+        settings.flushIfNeeded()
+        if let tap, !CGEvent.tapIsEnabled(tap: tap) { recoverTap() }
     }
     private func canTapKeys() -> Bool {
         // Quartz can return a mixed tap with its keyboard bits removed. Probe a single key event
@@ -595,6 +597,9 @@ final class KeyboardEngine {
             if secure { conversionDiagnostics.record(.keyboard, "secureInput") }
             resetKeyboardState(); return event
         }
+        // Mouse drags and releases must stay in replay order, but are never
+        // shortcut strokes. Pass them through even while recording a shortcut.
+        guard type == .keyDown || type == .flagsChanged else { return event }
         let key = UInt16(event.getIntegerValueField(.keyboardEventKeycode)), flags = event.flags.rawValue & Shortcut.mask
         if type == .keyDown, event.getIntegerValueField(.keyboardEventAutorepeat) == 0 { suppressedKeys.remove(key) }
         if settings.recording != nil {
