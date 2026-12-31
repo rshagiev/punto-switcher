@@ -43,6 +43,7 @@ struct SelfLearningChecks {
             try checks.testDecliningResetsCountAndSuppressionStopsFuturePrompts()
             try checks.testLearnedRussianSpellingKeepsMatchingAfterReload()
             try checks.testReadbackDistinguishesDeliveryFromEditorChange()
+            try checks.testBoundaryDecisions()
             try checks.testRememberedManualCorrectionBecomesAnExactRule()
             try checks.testConversionDiagnosticsAreOptInAndExportInOrder()
             print("PASS: modifier chords, event tap recovery, Secure Input, self-learning and diagnostic export")
@@ -249,6 +250,40 @@ struct SelfLearningChecks {
         engine.settings.value.rules = [UserRule(text: "kkv"), UserRule(text: "llm", switches: true)]
         try check(!engine.shouldAutomaticallyConvert("kkv", completed: true))
         try check(engine.shouldAutomaticallyConvert("llm", completed: true))
+    }
+
+    func testBoundaryDecisions() throws {
+        let engine = try makeEngine(learning: false, showPrompt: false)
+        engine.settings.value.english = "com.apple.keylayout.ABC"
+        engine.settings.value.russian = "com.apple.keylayout.Russian"
+        engine.ownerSource = engine.settings.value.english
+        func result(_ input: String) -> String? {
+            engine.boundaryCandidate(input, boundary: "space", source: engine.ownerSource).map {
+                engine.convert($0.word) + $0.suffix
+            }
+        }
+        try check(result("hello,") == nil && result("llm!") == nil)
+        try check(result("ghbdtn,") == "привет," && result("ghbdtn...") == "привет...")
+        try check(result("pyf.") == "знаю" && result("pyf.,") == "знаю,")
+        try check(result("kkv?!") == "ллм?!")
+
+        // The next boundary must see new rules, including a literal comma.
+        engine.settings.value.rules = [UserRule(text: "ghbdtn,")]
+        try check(result("ghbdtn,") == nil)
+        engine.settings.value.rules[0].switches = true
+        try check(result("ghbdtn,") == "приветб")
+        let focus = Focus(pid: getpid(), element: nil, window: nil, appID: "test.fixture")
+        engine.undo = ("before", "after", "", focus, engine.ownerSource, true, nil)
+        try check(result("ghbdtn,") == nil)
+        engine.undo = nil
+        engine.settings.value.rules = []
+        engine.ownerSource = engine.settings.value.russian
+        try check(result("руддщ,") == "hello,")
+        // Both directions match the dictionary. The destination veto still wins.
+        let ambiguous = "ашн!"
+        try check(engine.rules.decision(for: engine.normalize(ambiguous), completed: true, userRules: []) == .dictionaryAllows)
+        try check(engine.rules.shouldConvert(engine.convert(ambiguous), completed: true, userRules: []))
+        try check(result(ambiguous) == nil)
     }
 
     func testOneAutomaticSwitchPerWord() throws {
