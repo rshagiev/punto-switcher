@@ -16,9 +16,15 @@ struct SelfLearningChecks {
         let resources = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
         let checks = SelfLearningChecks(folder: folder, resources: resources)
         do {
+            if CommandLine.arguments.dropFirst(3).first == "--input-soak" {
+                try checks.testInputSoak()
+                return
+            }
             try checks.testRangeReadback()
             try checks.testTerminalReplay()
             try checks.testSystemLayouts()
+            try checks.testIdleSettingsAndRetry()
+            try checks.testPointerPassThroughDuringRecording()
             try checks.testModernTerms()
             try checks.testOneAutomaticSwitchPerWord()
             try checks.testEarlyCorrectionKeepsPunctuationInUndo()
@@ -37,6 +43,7 @@ struct SelfLearningChecks {
             try checks.testDecliningResetsCountAndSuppressionStopsFuturePrompts()
             try checks.testLearnedRussianSpellingKeepsMatchingAfterReload()
             try checks.testReadbackDistinguishesDeliveryFromEditorChange()
+            try checks.testBoundaryDecisions()
             try checks.testRememberedManualCorrectionBecomesAnExactRule()
             try checks.testConversionDiagnosticsAreOptInAndExportInOrder()
             print("PASS: modifier chords, event tap recovery, Secure Input, self-learning and diagnostic export")
@@ -139,6 +146,78 @@ struct SelfLearningChecks {
         try check(stored.english == us && stored.russian == pc && stored.automatic)
     }
 
+    func testIdleSettingsAndRetry() throws {
+        let engine = try makeEngine(learning: false, showPrompt: false)
+        let settings = engine.settings
+        let file = settings.folder.appendingPathComponent("settings.json")
+        let manager = FileManager.default
+        func inode() throws -> UInt64 {
+            let attributes = try manager.attributesOfItem(atPath: file.path)
+            guard let id = attributes[.systemFileNumber] as? UInt64 else { throw CheckFailure(line: #line) }
+            return id
+        }
+        let original = try inode()
+        engine.performMaintenance()
+        let first = try inode()
+        try check(first != original)
+        for _ in 0..<4 { engine.performMaintenance() }
+        let idle = try inode()
+        try check(idle == first)
+
+        // A maintenance tick can race the delayed save on the main queue.
+        settings.value.automatic = false
+        engine.performMaintenance()
+        let edited = try inode()
+        try check(edited != idle)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+        let delayed = try inode()
+        try check(delayed == edited)
+        let saved = try JSONDecoder().decode(Preferences.self, from: Data(contentsOf: file))
+        try check(!saved.automatic)
+
+        // Block the atomic replacement until the delayed attempt has failed.
+        try manager.removeItem(at: file)
+        try manager.createDirectory(at: file, withIntermediateDirectories: false)
+        settings.value.automatic = true
+        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+        try manager.removeItem(at: file)
+        engine.performMaintenance()
+        let retried = try JSONDecoder().decode(Preferences.self, from: Data(contentsOf: file))
+        try check(retried.automatic)
+        settings.value.automatic = false
+        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+        let debounced = try JSONDecoder().decode(Preferences.self, from: Data(contentsOf: file))
+        try check(!debounced.automatic)
+        print("PASS: initial save, idle maintenance, debounce, retry")
+    }
+
+    func testPointerPassThroughDuringRecording() throws {
+        let engine = try makeEngine(learning: false, showPrompt: false)
+        engine.beginShortcutRecording(0)
+        let cases: [(CGMouseButton, CGEventType, CGEventType)] = [
+            (.left, .leftMouseDragged, .leftMouseUp), (.right, .rightMouseDragged, .rightMouseUp),
+            (.center, .otherMouseDragged, .otherMouseUp)
+        ]
+        for (button, drag, up) in cases {
+            for type in [drag, up] {
+                guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: .zero,
+                                          mouseButton: button) else { throw CheckFailure(line: #line) }
+                try check(engine.handle(type, event) === event)
+                try check(engine.settings.recording == 0)
+                guard let operation = engine.beginInputOperation() else { throw CheckFailure(line: #line) }
+                try check(engine.handle(type, event) == nil)
+                try check(engine.endInputOperation(operation))
+                guard let tag = engine.prepareReplay() else { throw CheckFailure(line: #line) }
+                try check(replay(tag, in: engine)?.type == type)
+                try check(engine.deferredEvents.isEmpty && engine.settings.recording == 0)
+            }
+        }
+        guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero,
+                                 mouseButton: .left) else { throw CheckFailure(line: #line) }
+        try check(engine.handle(.leftMouseDown, down) === down && engine.settings.recording == nil)
+        print("PASS: recording passes mouse drag and release, preserves replay, cancels on click")
+    }
+
     func testModernTerms() throws {
         let engine = try makeEngine(learning: false, showPrompt: false)
         engine.settings.value.english = "com.apple.keylayout.ABC"
@@ -171,6 +250,40 @@ struct SelfLearningChecks {
         engine.settings.value.rules = [UserRule(text: "kkv"), UserRule(text: "llm", switches: true)]
         try check(!engine.shouldAutomaticallyConvert("kkv", completed: true))
         try check(engine.shouldAutomaticallyConvert("llm", completed: true))
+    }
+
+    func testBoundaryDecisions() throws {
+        let engine = try makeEngine(learning: false, showPrompt: false)
+        engine.settings.value.english = "com.apple.keylayout.ABC"
+        engine.settings.value.russian = "com.apple.keylayout.Russian"
+        engine.ownerSource = engine.settings.value.english
+        func result(_ input: String) -> String? {
+            engine.boundaryCandidate(input, boundary: "space", source: engine.ownerSource).map {
+                engine.convert($0.word) + $0.suffix
+            }
+        }
+        try check(result("hello,") == nil && result("llm!") == nil)
+        try check(result("ghbdtn,") == "привет," && result("ghbdtn...") == "привет...")
+        try check(result("pyf.") == "знаю" && result("pyf.,") == "знаю,")
+        try check(result("kkv?!") == "ллм?!")
+
+        // The next boundary must see new rules, including a literal comma.
+        engine.settings.value.rules = [UserRule(text: "ghbdtn,")]
+        try check(result("ghbdtn,") == nil)
+        engine.settings.value.rules[0].switches = true
+        try check(result("ghbdtn,") == "приветб")
+        let focus = Focus(pid: getpid(), element: nil, window: nil, appID: "test.fixture")
+        engine.undo = ("before", "after", "", focus, engine.ownerSource, true, nil)
+        try check(result("ghbdtn,") == nil)
+        engine.undo = nil
+        engine.settings.value.rules = []
+        engine.ownerSource = engine.settings.value.russian
+        try check(result("руддщ,") == "hello,")
+        // Both directions match the dictionary. The destination veto still wins.
+        let ambiguous = "ашн!"
+        try check(engine.rules.decision(for: engine.normalize(ambiguous), completed: true, userRules: []) == .dictionaryAllows)
+        try check(engine.rules.shouldConvert(engine.convert(ambiguous), completed: true, userRules: []))
+        try check(result(ambiguous) == nil)
     }
 
     func testOneAutomaticSwitchPerWord() throws {
@@ -758,4 +871,102 @@ private struct CheckFailure: Error, CustomStringConvertible {
 
 private func check(_ condition: @autoclosure () -> Bool, line: UInt = #line) throws {
     guard condition() else { throw CheckFailure(line: line) }
+}
+
+// Run separately so previous fixtures and their pending timers cannot affect memory samples.
+private extension SelfLearningChecks {
+    func testInputSoak() throws {
+        let engine = try makeEngine(learning: false, showPrompt: false,
+                                    access: TextAccess { _ in preconditionFailure("Unexpected event post") },
+                                    captureReplayDestination: { { true } })
+        let settings = engine.settings
+        let file = settings.folder.appendingPathComponent("settings.json")
+        let manager = FileManager.default
+        let buttons: [(CGMouseButton, CGEventType, CGEventType, CGEventType)] = [
+            (.left, .leftMouseDown, .leftMouseDragged, .leftMouseUp),
+            (.right, .rightMouseDown, .rightMouseDragged, .rightMouseUp),
+            (.center, .otherMouseDown, .otherMouseDragged, .otherMouseUp)
+        ]
+        let started = ProcessInfo.processInfo.systemUptime
+        var direct = 0, queued = 0, samples = [UInt64]()
+        engine.performMaintenance()
+        for round in 1...240 {
+            try autoreleasepool {
+                for (button, down, drag, up) in buttons {
+                    let events = try [drag, up, down, drag, up].enumerated().map { index, type in
+                        guard let event = CGEvent(mouseEventSource: nil, mouseType: type,
+                                                  mouseCursorPosition: CGPoint(x: index, y: round),
+                                                  mouseButton: button) else { throw CheckFailure(line: #line) }
+                        return event
+                    }
+                    engine.beginShortcutRecording(0)
+                    for _ in 0..<1000 {
+                        for event in events.prefix(2) {
+                            try check(engine.handle(event.type, event) === event)
+                            direct += 1
+                        }
+                    }
+                    try check(settings.recording == 0)
+                    guard let operation = engine.beginInputOperation() else { throw CheckFailure(line: #line) }
+                    for event in events { try check(engine.handle(event.type, event) == nil) }
+                    try check(engine.endInputOperation(operation))
+                    for (index, event) in events.enumerated() {
+                        guard let tag = engine.prepareReplay(), let result = replay(tag, in: engine) else {
+                            throw CheckFailure(line: #line)
+                        }
+                        try check(result.type == event.type && result.location == event.location)
+                        try check(result.getIntegerValueField(.mouseEventButtonNumber) == event.getIntegerValueField(.mouseEventButtonNumber))
+                        try check(settings.recording == (index < 2 ? 0 : nil))
+                        queued += 1
+                    }
+                    try check(engine.deferredEvents.isEmpty && engine.pendingReplay == nil)
+                }
+
+                // Coalesce a burst, then exercise the timer, debounce, retry and explicit flush.
+                settings.value.automatic.toggle()
+                settings.value.learningCounts["fixture"] = round
+                settings.setAppMode(round.isMultiple(of: 2) ? .manual : .disabled, for: "test.fixture")
+                switch round % 4 {
+                case 0: engine.performMaintenance()
+                case 1: break
+                case 2:
+                    try manager.removeItem(at: file)
+                    try manager.createDirectory(at: file, withIntermediateDirectories: false)
+                    engine.performMaintenance()
+                    try manager.removeItem(at: file)
+                    engine.performMaintenance()
+                default: settings.flush()
+                }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+                let saved = try JSONDecoder().decode(Preferences.self, from: Data(contentsOf: file))
+                try check(saved.automatic == settings.value.automatic && saved.learningCounts["fixture"] == round)
+                try check(saved.appProfiles == settings.value.appProfiles)
+                let before = try manager.attributesOfItem(atPath: file.path)[.systemFileNumber] as? UInt64
+                for _ in 0..<60 { engine.performMaintenance() }
+                let after = try manager.attributesOfItem(atPath: file.path)[.systemFileNumber] as? UInt64
+                try check(before != nil && before == after)
+            }
+            if round.isMultiple(of: 10) {
+                var info = rusage_info_v2()
+                let result = withUnsafeMutablePointer(to: &info) {
+                    $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                        proc_pid_rusage(getpid(), RUSAGE_INFO_V2, $0)
+                    }
+                }
+                try check(result == 0 && info.ri_phys_footprint > 0)
+                samples.append(info.ri_phys_footprint)
+                print("round=\(round) footprint=\(info.ri_phys_footprint) rss=\(info.ri_resident_size)")
+                fflush(stdout)
+            }
+        }
+        let reloaded = Settings(folder: settings.folder)
+        try check(reloaded.value.learningCounts["fixture"] == 240)
+        try check(reloaded.value.appProfiles == settings.value.appProfiles)
+        // Skip warm-up. Compare medians across 5 samples to tolerate allocator noise.
+        let early = samples.dropFirst(4).prefix(5).sorted()[2]
+        let late = samples.suffix(5).sorted()[2]
+        print("footprint early=\(early) late=\(late) bytes")
+        try check(late <= early + 2 * 1024 * 1024)
+        print("PASS: \(direct) direct, \(queued) replayed, 240 saves, 60 retries, 14400 idle checks in \(ProcessInfo.processInfo.systemUptime - started)s")
+    }
 }

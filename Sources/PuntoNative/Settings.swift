@@ -63,6 +63,8 @@ final class Settings: ObservableObject {
     let activity: LocalActivity
     let existingInstall: Bool
     private var saveTask: DispatchWorkItem?
+    // The first maintenance pass persists imported defaults and migrations.
+    private var needsSave = true
     init(folder: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/PuntoNative")) {
         self.folder = folder
         let url = folder.appendingPathComponent("settings.json")
@@ -133,11 +135,31 @@ final class Settings: ObservableObject {
         updated.exceptions.removeAll { $0 == id }
         value = updated
     }
-    func flush() {
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        if let d = try? JSONEncoder().encode(value) { try? d.write(to: folder.appendingPathComponent("settings.json"), options: .atomic) }
+    func flushIfNeeded() {
+        if needsSave { flush() }
     }
-    private func save() { saveTask?.cancel(); let t = DispatchWorkItem { [weak self] in self?.flush() }; saveTask = t; DispatchQueue.main.asyncAfter(deadline: .now()+0.4, execute: t) }
+
+    func flush() {
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try JSONEncoder().encode(value).write(to: folder.appendingPathComponent("settings.json"), options: .atomic)
+            needsSave = false
+            saveTask?.cancel()
+            saveTask = nil
+        } catch {
+            // Retry on the next maintenance pass even if no more edits arrive.
+            needsSave = true
+        }
+    }
+
+    private func save() {
+        needsSave = true
+        saveTask?.cancel()
+        let task = DispatchWorkItem { [weak self] in self?.flushIfNeeded() }
+        saveTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: task)
+    }
+
     func setLogin(_ enabled: Bool) {
         do { if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }; loginError = "" }
         catch { loginError = error.localizedDescription }

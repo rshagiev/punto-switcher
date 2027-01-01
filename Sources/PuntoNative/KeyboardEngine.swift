@@ -183,10 +183,12 @@ final class KeyboardEngine {
             }
         }
         maintenance = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            self.settings.flush()
-            if let tap = self.tap, !CGEvent.tapIsEnabled(tap: tap) { self.recoverTap() }
+            self?.performMaintenance()
         }
+    }
+    func performMaintenance() {
+        settings.flushIfNeeded()
+        if let tap, !CGEvent.tapIsEnabled(tap: tap) { recoverTap() }
     }
     private func canTapKeys() -> Bool {
         // Quartz can return a mixed tap with its keyboard bits removed. Probe a single key event
@@ -595,6 +597,9 @@ final class KeyboardEngine {
             if secure { conversionDiagnostics.record(.keyboard, "secureInput") }
             resetKeyboardState(); return event
         }
+        // Mouse drags and releases must stay in replay order, but are never
+        // shortcut strokes. Pass them through even while recording a shortcut.
+        guard type == .keyDown || type == .flagsChanged else { return event }
         let key = UInt16(event.getIntegerValueField(.keyboardEventKeycode)), flags = event.flags.rawValue & Shortcut.mask
         if type == .keyDown, event.getIntegerValueField(.keyboardEventAutorepeat) == 0 { suppressedKeys.remove(key) }
         if settings.recording != nil {
@@ -803,13 +808,7 @@ final class KeyboardEngine {
             diagnose(.boundary, "wordTooLong", word: word, boundary: boundary.rawValue, source: source)
             return .skipped
         }
-        guard let candidate = TrailingPunctuation.conversionCandidate(word, isRussianWord: {
-                  ownerSource == settings.value.english && endings.contains(convert($0))
-              }, decision: {
-                  rules.decision(for:normalize($0),completed:true,userRules:settings.value.rules,typedWord:$0,pc:settings.value.russian.contains("Win"))
-              }, shouldConvert: {
-                  shouldAutomaticallyConvert($0,completed:true,boundary:boundary.rawValue,source:source)
-              }) else { return .skipped }
+        guard let candidate = boundaryCandidate(word, boundary: boundary.rawValue, source: source) else { return .skipped }
         guard let owner else {
             diagnose(.boundary, "focusChanged", word: word, boundary: boundary.rawValue, source: source)
             return .skipped
@@ -822,7 +821,30 @@ final class KeyboardEngine {
         return performTyped(before:word,after:converted,suffix:"",appendKey:key,appendFlags:flags,focus:owner,purpose:.automatic,learningWord:candidate.word)
     }
 
-    func shouldAutomaticallyConvert(_ word: String, completed: Bool, boundary: String? = nil, source: String? = nil) -> Bool {
+    func boundaryCandidate(_ word: String, boundary: String, source: String) -> (word: String, suffix: String)? {
+        // Punctuation can be a literal suffix or part of the word. Reuse only
+        // the rule lookup within this boundary, never the final conversion veto.
+        var decisions: [String: AutoRules.Decision] = [:]
+        return TrailingPunctuation.conversionCandidate(word, isRussianWord: {
+            ownerSource == settings.value.english && endings.contains(convert($0))
+        }, decision: { candidate in
+            if let known = decisions[candidate] { return known }
+            let result = ruleDecision(candidate, completed: true)
+            decisions[candidate] = result
+            return result
+        }, shouldConvert: { candidate in
+            shouldAutomaticallyConvert(candidate, completed: true, boundary: boundary, source: source,
+                                       knownDecision: decisions[candidate])
+        })
+    }
+
+    private func ruleDecision(_ word: String, completed: Bool) -> AutoRules.Decision {
+        rules.decision(for: normalize(word), completed: completed, userRules: settings.value.rules,
+                       typedWord: word, pc: settings.value.russian.contains("Win"))
+    }
+
+    func shouldAutomaticallyConvert(_ word: String, completed: Bool, boundary: String? = nil, source: String? = nil,
+                                    knownDecision: AutoRules.Decision? = nil) -> Bool {
         guard !word.isEmpty else { return false }
         guard word.count < 32 else {
             if completed { diagnose(.boundary, "wordTooLong", word: word, boundary: boundary, source: source) }
@@ -835,8 +857,7 @@ final class KeyboardEngine {
             if completed { diagnose(.boundary, "justConverted", word:word, boundary:boundary, source:source) }
             return false
         }
-        let normalized = normalize(word)
-        let decision = rules.decision(for:normalized,completed:completed,userRules:settings.value.rules,typedWord:word,pc:settings.value.russian.contains("Win"))
+        let decision = knownDecision ?? ruleDecision(word, completed: completed)
         if completed || decision != .triggerMissing {
             diagnose(completed ? .boundary : .whileTyping, decision.rawValue, word: word, boundary: boundary, source: source)
         }
